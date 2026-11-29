@@ -4,9 +4,8 @@ from datetime import datetime
 import logging
 from pathlib import Path
 
-import httpx
-
 from config.settings import settings
+from services.ai_http import ai_async_client
 
 
 class FashionTrendService:
@@ -59,7 +58,7 @@ class FashionTrendService:
             ],
         }
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with ai_async_client(60.0) as client:
             response = await client.post(
                 f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                 headers=headers,

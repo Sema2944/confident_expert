@@ -4,10 +4,9 @@ import logging
 from pathlib import Path
 import random
 
-import httpx
-
 from config.categories import normalize_category
 from config.settings import settings
+from services.ai_http import ai_async_client
 
 OCCASION_LABELS_RU = {
     "work_office": "Офис", "interview": "Собеседование",
@@ -295,7 +294,7 @@ class OutfitService:
             ],
         }
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with ai_async_client(60.0) as client:
             response = await client.post(
                 f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                 headers=headers,

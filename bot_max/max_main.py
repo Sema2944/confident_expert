@@ -51,6 +51,7 @@ async def main():
         return
 
     bot = Bot(token)
+    bot.set_api_url(settings.max_api_url.rstrip("/"))
 
     me_user_id: int | None = None
     me_username: str | None = None

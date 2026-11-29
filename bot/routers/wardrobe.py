@@ -1303,7 +1303,7 @@ async def handle_check_photo(message: Message, state: FSMContext) -> None:
     try:
         from io import BytesIO
         import base64
-        import httpx
+        from services.ai_http import ai_async_client
         from config.settings import settings
 
         async def _download_b64(fid: str) -> str:
@@ -1324,7 +1324,7 @@ async def handle_check_photo(message: Message, state: FSMContext) -> None:
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_2}"}},
         ]
 
-        async with httpx.AsyncClient(timeout=40.0) as client:
+        async with ai_async_client(40.0) as client:
             resp = await client.post(
                 f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {settings.ai_api_key}", "Content-Type": "application/json"},

@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import ErrorEvent
 
 from aiogram import F, Router
@@ -18,6 +19,14 @@ from bot.states import BotStates
 from bot.storage import init_storage
 from config.logging import setup_logging
 from config.settings import settings
+
+
+def create_telegram_bot(token: str) -> Bot:
+    """aiogram Bot. Если задан TG_PROXY_URL, все запросы к Telegram идут через прокси."""
+    proxy = settings.tg_proxy_url
+    if proxy:
+        return Bot(token=token, session=AiohttpSession(proxy=proxy))
+    return Bot(token=token)
 
 
 async def log_telegram_identity(bot: Bot) -> None:
@@ -102,7 +111,7 @@ async def main() -> None:
             "Для только MAX используйте python -m bot_max.max_main."
         )
     await init_storage()
-    bot = Bot(token=tg_token)
+    bot = create_telegram_bot(tg_token)
     await log_telegram_identity(bot)
     dispatcher = build_dispatcher()
     _log_router_overview(dispatcher)

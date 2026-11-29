@@ -6,8 +6,8 @@ import logging
 from io import BytesIO
 from urllib.parse import quote_plus
 
-import httpx
 from config.settings import settings
+from services.ai_http import ai_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ async def describe_item_for_search(bot, file_id: str) -> dict | None:
     ]
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with ai_async_client(30.0) as client:
             resp = await client.post(
                 f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {settings.ai_api_key}", "Content-Type": "application/json"},

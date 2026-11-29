@@ -33,6 +33,7 @@ async def _run() -> int:
         return 2
 
     bot = Bot(token)
+    bot.set_api_url((os.environ.get("MAX_API_URL") or "https://platform-api.max.ru").strip().rstrip("/"))
     try:
         me = await bot.get_me()
         print(

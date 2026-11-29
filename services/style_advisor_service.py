@@ -2,9 +2,8 @@
 
 import logging
 
-import httpx
-
 from config.settings import settings
+from services.ai_http import ai_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +37,7 @@ async def generate_personal_advice(items: list[dict]) -> str | None:
 Формат: эмодзи + заголовок + совет. Без нумерации. Обращайся на «ты»."""
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with ai_async_client(30.0) as client:
             resp = await client.post(
                 f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {settings.ai_api_key}", "Content-Type": "application/json"},

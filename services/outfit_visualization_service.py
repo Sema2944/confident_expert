@@ -12,6 +12,7 @@ from io import BytesIO
 
 import httpx
 from config.settings import settings
+from services.ai_http import ai_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ async def describe_items_for_mannequin(bot, items_payload: dict[str, list[str]])
         return ""
 
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with ai_async_client(60.0) as client:
             resp = await client.post(
                 f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {settings.ai_api_key}", "Content-Type": "application/json"},
@@ -115,7 +116,7 @@ async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | No
 
     for attempt in range(max_retries):
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with ai_async_client(120.0) as client:
                 resp = await client.post(
                     f"{settings.image_api_base.rstrip('/')}/images/generations",
                     headers={"Authorization": f"Bearer {settings.image_api_key}", "Content-Type": "application/json"},

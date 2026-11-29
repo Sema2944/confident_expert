@@ -3,10 +3,9 @@ import base64
 import json
 import logging
 
-import httpx
-
 from config.categories import CATEGORY_LABELS_RU
 from config.settings import settings
+from services.ai_http import ai_async_client
 from bot.utils.translate import (
     EN_TO_RU, COLOR_EN_TO_RU, is_cyrillic, translate_display_name,
 )
@@ -72,7 +71,7 @@ class AIAnalyzeService:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with ai_async_client(60.0) as client:
                 response = await client.post(
                     f"{settings.ai_api_base.rstrip('/')}/chat/completions",
                     headers=headers,

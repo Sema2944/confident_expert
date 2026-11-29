@@ -55,12 +55,27 @@ class Settings(BaseSettings):
     s3_bucket: str = "shkaf-rabotaet"
     s3_endpoint: str = "https://storage.yandexcloud.net"
     max_bot_token: str | None = None
+    # Прокси только для Telegram (aiogram). Пусто: без прокси. Пример: socks5://user:pass@host:port
+    tg_proxy_url: str | None = None
+    # Прокси только для запросов к AI_API_BASE и IMAGE_API_BASE (OpenAI). Пусто: без прокси.
+    ai_proxy_url: str | None = None
+    # Адрес API MAX. platform-api2.max.ru (дефолт maxapi 1.2.x) имеет сертификат Russian Trusted CA.
+    max_api_url: str = "https://platform-api.max.ru"
 
     @model_validator(mode="after")
     def normalize_runtime(self) -> "Settings":
         resolved = resolve_database_url(self.db_url, self.database_url)
         self.db_url = resolved or None
         self.tg_mode = normalize_tg_mode(self.tg_mode)
+        # Пустая переменная в .env (AI_API_BASE=) даёт "", а не дефолт. Возвращаем дефолт.
+        if not (self.ai_api_base or "").strip():
+            self.ai_api_base = "https://api.openai.com/v1"
+        if not (self.image_api_base or "").strip():
+            self.image_api_base = "https://api.openai.com/v1"
+        if not (self.max_api_url or "").strip():
+            self.max_api_url = "https://platform-api.max.ru"
+        self.tg_proxy_url = (self.tg_proxy_url or "").strip() or None
+        self.ai_proxy_url = (self.ai_proxy_url or "").strip() or None
         return self
 
     @model_validator(mode="after")

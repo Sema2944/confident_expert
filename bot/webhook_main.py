@@ -6,7 +6,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
-from bot.main import build_dispatcher, log_telegram_identity
+from bot.main import build_dispatcher, create_telegram_bot, log_telegram_identity
 from bot.runtime import normalize_tg_mode
 from bot.scheduler import start_schedulers
 from bot.storage import init_storage
@@ -65,7 +65,7 @@ async def main() -> None:
     tg_token = (settings.bot_token or "").strip()
     if not tg_token:
         raise RuntimeError("BOT_TOKEN is required for Telegram webhook mode")
-    bot = Bot(token=tg_token)
+    bot = create_telegram_bot(tg_token)
     await log_telegram_identity(bot)
     dp: Dispatcher = build_dispatcher()
 
