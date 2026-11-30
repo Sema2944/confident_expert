@@ -1,4 +1,5 @@
 from aiogram.client.session.aiohttp import AiohttpSession
+from httpx_socks import AsyncProxyTransport
 
 from bot.main import create_telegram_bot
 from config.settings import Settings, settings
@@ -20,9 +21,11 @@ def test_telegram_bot_with_proxy(monkeypatch):
 
 def test_ai_async_client_with_and_without_proxy(monkeypatch):
     monkeypatch.setattr(settings, "ai_proxy_url", None)
-    assert ai_async_client(5.0) is not None
-    monkeypatch.setattr(settings, "ai_proxy_url", "http://127.0.0.1:3128")
-    assert ai_async_client(5.0) is not None
+    plain = ai_async_client(5.0)
+    assert not isinstance(plain._transport, AsyncProxyTransport)
+    monkeypatch.setattr(settings, "ai_proxy_url", "socks5://127.0.0.1:1080")
+    proxied = ai_async_client(5.0)
+    assert isinstance(proxied._transport, AsyncProxyTransport)
 
 
 def test_empty_ai_api_base_falls_back_to_default():
