@@ -96,6 +96,38 @@ def _color_compatibility_score(items_in_outfit: list[dict]) -> float:
     return 0.6
 
 
+ADD_TOP_MESSAGE = "Добавь верх"
+ADD_BOTTOM_MESSAGE = "Добавь низ"
+ADD_SHOES_MESSAGE = "Добавь обувь, чтобы образ был полным"
+
+
+def outfit_requirement_messages(items: list[dict]) -> tuple[list[str], str | None]:
+    """Что мешает собрать образ и нужна ли обувь для полного комплекта.
+
+    Первое значение — фразы, из-за которых образ собрать нельзя.
+    Второе — подсказка про обувь: образ без неё всё равно показываем.
+    """
+    categories = {normalize_category(item.get("category") or "") for item in items}
+    blockers: list[str] = []
+    if "top" not in categories and "onepiece" not in categories:
+        blockers.append(ADD_TOP_MESSAGE)
+    if "bottom" not in categories and "onepiece" not in categories:
+        blockers.append(ADD_BOTTOM_MESSAGE)
+    shoes_note = None if "shoes" in categories else ADD_SHOES_MESSAGE
+    return blockers, shoes_note
+
+
+def _composition_label(*, use_dress: bool, shoe: dict | None, outerwear: dict | None, accessory: dict | None) -> str:
+    parts = ["Платье" if use_dress else "Верх + низ"]
+    if shoe:
+        parts.append("обувь")
+    if outerwear:
+        parts.append("верхняя одежда")
+    if accessory:
+        parts.append("аксессуары")
+    return " + ".join(parts)
+
+
 def _filter_items_for_context(
     items: list[dict],
     occasion: str,
@@ -345,9 +377,6 @@ class OutfitService:
         shoes = grouped.get("shoes", [])
         accessories = grouped.get("accessory", [])
 
-        if not shoes:
-            return None, []
-
         use_dress = bool(dresses and (not tops or not bottoms or item_offset % 2 == 1))
 
         top = None if use_dress else self._pick_with_offset(tops, item_offset)
@@ -359,7 +388,7 @@ class OutfitService:
         if not use_dress and (not top or not bottom):
             return None, []
 
-        shoe = self._pick_with_offset(shoes, item_offset)
+        shoe = self._pick_with_offset(shoes, item_offset) if shoes else None
         outerwear = self._pick_with_offset(outerwears, item_offset) if outerwears else None
         accessory = self._pick_with_offset(accessories, item_offset) if accessories else None
 
@@ -383,9 +412,7 @@ class OutfitService:
 
         description = (
             f"Образ {index + 1}: {OCCASION_LABELS_RU.get(occasion, occasion)} · {SEASON_LABELS_RU.get(season, season)}. "
-            f"{'Платье + обувь' if use_dress else 'Верх + низ + обувь'}"
-            f"{' + верхняя одежда' if outerwear else ''}"
-            f"{' + аксессуары' if accessory else ''}."
+            f"{_composition_label(use_dress=use_dress, shoe=shoe, outerwear=outerwear, accessory=accessory)}."
         )
 
         image_prompt = self._build_image_prompt(
@@ -424,9 +451,6 @@ class OutfitService:
             _apply_liked_boost(grouped, liked_file_ids)
         if recently_used:
             _apply_recent_penalty(grouped, recently_used)
-
-        if not grouped.get("shoes"):
-            return []
 
         results: list[OutfitResult] = []
         start_offset = random.randint(0, 1_000_000)
@@ -550,8 +574,6 @@ class OutfitService:
             shoe = _pick_best(shoes, base_items_so_far)
             if shoe:
                 base_items_so_far.append(shoe)
-        if not shoe:
-            return None, []
 
         if not dress and not top and base_category not in ("top", "onepiece"):
             top = _pick_best(tops, base_items_so_far)
@@ -593,9 +615,7 @@ class OutfitService:
         use_dress = dress is not None
         description = (
             f"Образ {index + 1}: {OCCASION_LABELS_RU.get(occasion, occasion)} · {SEASON_LABELS_RU.get(season, season)}. "
-            f"{'Платье + обувь' if use_dress else 'Верх + низ + обувь'}"
-            f"{' + верхняя одежда' if outerwear else ''}"
-            f"{' + аксессуары' if accessory else ''}."
+            f"{_composition_label(use_dress=use_dress, shoe=shoe, outerwear=outerwear, accessory=accessory)}."
         )
         image_prompt = self._build_image_prompt(
             top=top, bottom=bottom, dress=dress,

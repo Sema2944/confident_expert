@@ -111,3 +111,89 @@ FORMALITY_RU: dict[str, str] = {
 def normalize_category(text: str) -> str | None:
     """Нормализует текст категории к каноническому значению."""
     return CATEGORY_ALIASES.get((text or "").strip().lower())
+
+
+CATEGORY_NAME_RU: dict[str, str] = {
+    "top": "Верх",
+    "bottom": "Низ",
+    "outerwear": "Верхняя одежда",
+    "shoes": "Обувь",
+    "accessory": "Аксессуары",
+    "headwear": "Головные уборы",
+    "onepiece": "Цельный образ",
+}
+
+
+def _fold_item_type(value: str) -> str:
+    return " ".join(value.strip().lower().replace("_", " ").replace("-", " ").split())
+
+
+def _typed(category: str, *names: str) -> dict[str, str]:
+    return {_fold_item_type(name): category for name in names}
+
+
+# Тип из распознавания → категория. Короткие признаки кроя («slim», «platform») сюда не входят.
+ITEM_TYPE_CATEGORY: dict[str, str] = {}
+ITEM_TYPE_CATEGORY.update(_typed(
+    "top",
+    "t-shirt", "tee", "shirt", "blouse", "polo", "tank top", "sweater", "pullover",
+    "hoodie", "sweatshirt", "cardigan", "turtleneck", "crop top", "top", "vest",
+    "tunic", "henley", "longsleeve", "long sleeve", "knit short sleeve",
+    "tracksuit", "track jacket",
+))
+ITEM_TYPE_CATEGORY.update(_typed(
+    "bottom",
+    "jeans", "pants", "trousers", "shorts", "skirt", "leggings", "joggers", "chinos",
+    "culottes", "cargo pants", "wide-leg pants", "slim pants", "straight pants",
+    "flared pants", "midi skirt", "mini skirt", "maxi skirt", "sweatpants",
+))
+ITEM_TYPE_CATEGORY.update(_typed(
+    "outerwear",
+    "jacket", "coat", "blazer", "parka", "bomber", "bomber jacket", "denim jacket",
+    "leather jacket", "down jacket", "puffer", "puffer jacket", "trench", "trench coat",
+    "windbreaker", "raincoat", "fur coat", "overcoat", "shearling",
+))
+ITEM_TYPE_CATEGORY.update(_typed(
+    "onepiece",
+    "dress", "jumpsuit", "romper", "overall", "overalls", "sundress", "gown",
+))
+ITEM_TYPE_CATEGORY.update(_typed(
+    "shoes",
+    "sneakers", "boots", "ankle boots", "ankle_boots", "high boots", "knee boots",
+    "knee-high boots", "combat boots", "sandals", "loafers", "heels", "flats",
+    "mules", "slides", "slippers", "oxfords", "oxford", "derby", "pumps",
+    "chelsea boots", "running shoes", "trainers", "flip flops", "espadrilles",
+    "ugg boots", "uggs", "shoes", "shoe",
+))
+ITEM_TYPE_CATEGORY.update(_typed(
+    "accessory",
+    "bag", "handbag", "backpack", "clutch", "belt", "scarf", "gloves", "sunglasses",
+    "watch", "bracelet", "necklace", "earrings", "ring", "tie", "bow tie",
+    "pocket square", "tote", "crossbody",
+))
+ITEM_TYPE_CATEGORY.update(_typed(
+    "headwear",
+    "hat", "cap", "beanie",
+))
+
+
+def category_from_item_type(item_type: str | None) -> str | None:
+    """Категория, если тип вещи однозначно к ней относится."""
+    if not item_type:
+        return None
+    folded = _fold_item_type(item_type)
+    if not folded or folded == "unknown":
+        return None
+    return ITEM_TYPE_CATEGORY.get(folded)
+
+
+def apply_recognized_category(chosen: str | None, item_type: str | None) -> tuple[str | None, str | None]:
+    """Если распознанный тип относится к другой категории, сохраняем её.
+
+    Второй элемент — фраза для ответа или None, если кнопку менять не нужно.
+    """
+    chosen_norm = normalize_category(chosen or "") or (chosen or None)
+    detected = category_from_item_type(item_type)
+    if not chosen_norm or not detected or detected == chosen_norm:
+        return chosen_norm, None
+    return detected, f"Положила в категорию {CATEGORY_NAME_RU.get(detected, detected)}"

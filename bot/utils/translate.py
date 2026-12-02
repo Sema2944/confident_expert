@@ -62,6 +62,27 @@ EN_TO_RU: dict[str, str] = {
     "tote": "тоут", "crossbody": "кроссбоди",
 }
 
+
+def _fold_item_type(value: str) -> str:
+    return " ".join(value.strip().lower().replace("_", " ").replace("-", " ").split())
+
+
+_FOLDED_EN_TO_RU = {_fold_item_type(key): label for key, label in EN_TO_RU.items()}
+
+
+def translate_item_type(value: str | None) -> str:
+    """Тип вещи из словаря → русский. ankle_boots и ankle boots дают «ботильоны»."""
+    if not value:
+        return ""
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() == "unknown":
+        return "" if cleaned.lower() == "unknown" else cleaned
+    folded = _fold_item_type(cleaned)
+    mapped = _FOLDED_EN_TO_RU.get(folded)
+    if mapped:
+        return mapped
+    return cleaned
+
 COLOR_EN_TO_RU: dict[str, str] = {
     "white": "белый", "black": "чёрный", "red": "красный",
     "blue": "синий", "navy": "тёмно-синий", "green": "зелёный",
@@ -179,17 +200,18 @@ def translate_display_name(
         return raw_name
 
     # Build Russian name from color + type
-    type_str = (item_type or "").strip().lower()
+    type_str = (item_type or "").strip()
     color_str = (primary_color or "").strip().lower()
 
-    ru_type = EN_TO_RU.get(type_str)
+    ru_type = translate_item_type(type_str) if type_str else ""
+    if ru_type == type_str.strip():
+        ru_type = ""
     ru_color = COLOR_EN_TO_RU.get(color_str)
 
-    if not ru_type:
-        # Try raw_name as type fallback
-        if raw_name:
-            name_lower = raw_name.strip().lower()
-            ru_type = EN_TO_RU.get(name_lower)
+    if not ru_type and raw_name:
+        translated_name = translate_item_type(raw_name.strip())
+        if translated_name and translated_name != raw_name.strip():
+            ru_type = translated_name
 
     if ru_type and ru_color:
         return f"{ru_color.capitalize()} {ru_type}"
@@ -214,8 +236,8 @@ def _translate_english_phrase(text: str) -> str | None:
         prefix = f"{color_en} "
         if lower.startswith(prefix):
             rest = text[len(color_en):].strip()
-            ru_type = EN_TO_RU.get(rest.lower())
-            if not ru_type:
+            ru_type = translate_item_type(rest)
+            if not ru_type or ru_type == rest:
                 return None
             return f"{COLOR_EN_TO_RU[color_en].capitalize()} {ru_type}"
     return None
