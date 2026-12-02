@@ -7,7 +7,7 @@ from config.categories import CATEGORY_LABELS_RU
 from config.settings import settings
 from services.ai_http import ai_async_client
 from bot.utils.translate import (
-    EN_TO_RU, COLOR_EN_TO_RU, is_cyrillic, translate_display_name,
+    EN_TO_RU, COLOR_EN_TO_RU, is_cyrillic, translate_color, translate_display_name,
 )
 
 
@@ -183,7 +183,7 @@ _SEASON_RU = {
 _FORMALITY_RU = {
     "sport": "спортивный",
     "casual": "повседневный",
-    "smart": "smart casual",
+    "smart": "смарт-кэжуал",
     "office": "офисный",
     "unknown": "не определён",
 }
@@ -221,7 +221,7 @@ def build_russian_item_summary(category: str, analysis: ItemAnalysis) -> str:
 
     color = analysis.primary_color
     if color and color != "unknown":
-        ru_color = COLOR_EN_TO_RU.get(color.lower(), color)
+        ru_color = translate_color(color)
         lines.append(f"• Цвет: {ru_color}")
 
     pattern = analysis.pattern

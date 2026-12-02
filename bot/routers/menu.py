@@ -120,7 +120,9 @@ async def show_more_menu(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Command("menu", ignore_mention=True), StateFilter("*"))
-async def cmd_menu(message: Message) -> None:
+async def cmd_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(BotStates.menu)
     await message.answer("Меню", reply_markup=menu_keyboard())
 
 

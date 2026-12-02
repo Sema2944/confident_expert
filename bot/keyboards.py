@@ -342,22 +342,18 @@ _BASE_CAT_EMOJI = {
 
 def base_item_select_keyboard(items: list[dict], occasion: str) -> InlineKeyboardMarkup:
     """Select base item for multi-outfit generation."""
-    from bot.utils.translate import EN_TO_RU, COLOR_EN_TO_RU, is_ascii_name
+    from bot.utils.translate import format_item_with_color
 
     rows: list[list[InlineKeyboardButton]] = []
     for item in items[:8]:
         cat = item.get("category", "")
         emoji = _BASE_CAT_EMOJI.get(cat, "📦")
-        name = item.get("display_name") or item.get("type") or "вещь"
-        if is_ascii_name(name):
-            name = EN_TO_RU.get(name.lower(), name)
-        color = item.get("primary_color") or ""
-        if color and is_ascii_name(color):
-            color = COLOR_EN_TO_RU.get(color.lower(), color)
-        # Skip color prefix if name already contains it
-        if color and name.lower().startswith(color.lower()):
-            color = ""
-        label = f"{emoji} {color} {name}".strip()[:40]
+        label_text = format_item_with_color(
+            item.get("display_name") or item.get("type"),
+            item.get("primary_color") or "",
+            item.get("type"),
+        )
+        label = f"{emoji} {label_text}".strip()[:40]
         rows.append([InlineKeyboardButton(
             text=label,
             callback_data=f"base:item:{item['id']}:{occasion}",

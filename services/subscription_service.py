@@ -103,9 +103,11 @@ async def describe_offer(user_id: int) -> dict:
 
 
 async def can_generate_outfit(user_id: int) -> tuple[bool, str]:
-    """Активный клуб разрешает образы. Бесплатных образов нет."""
+    """Активный клуб разрешает образы. Без подписки доступен один бесплатный образ."""
     user = await get_or_create_user(user_id)
     if subscription_is_active(user):
+        return True, ""
+    if int(user.get("outfit_requests_count") or 0) < 1:
         return True, ""
     offer = await describe_offer(user_id)
     return False, offer["paywall_text"]
@@ -126,7 +128,12 @@ def _as_naive(value: datetime) -> datetime:
 
 
 async def extend_subscription(user_id: int, days: int, *, db=None) -> None:
-    """Продлевает клуб на days от max(сейчас, текущий срок)."""
+    """Продлевает доступ: новый срок = max(сейчас, текущий subscription_until) + days.
+
+    У пользователя без будущего срока проба на 3 дня заканчивается примерно через 3 суток.
+    Если срок уже в будущем (например, после годового доступа), период добавляется к нему,
+    а не заменяет его.
+    """
     now = datetime.now(timezone.utc) if _USE_PG else datetime.now()
 
     async def _apply(connection) -> None:

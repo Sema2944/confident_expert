@@ -61,8 +61,18 @@ COMPLIMENTS = [
 ]
 
 
+def _actor_id(message: Message, user_id: int | None = None) -> int:
+    """Id человека. У callback.message from_user — это сам бот, поэтому id передают явно."""
+    if user_id:
+        return int(user_id)
+    if message.from_user:
+        return int(message.from_user.id)
+    return 0
+
+
 async def _log_outfit_event(event_name: str, message: Message, **kwargs) -> None:
-    payload = {"event": event_name, "user_id": message.from_user.id if message.from_user else None, **kwargs}
+    author_id = message.from_user.id if message.from_user else None
+    payload = {"event": event_name, "user_id": kwargs.pop("user_id", author_id), **kwargs}
     logging.info("outfit_event %s", payload)
 
 
@@ -102,20 +112,23 @@ async def _generate_and_show_outfit(
     occasion_code: str,
     season: str = "all",
     count: int = 1,
+    user_id: int | None = None,
 ) -> None:
-    # Trial gating
-    await get_or_create_user(message.from_user.id, message.from_user.username)
-    allowed, reason = await can_generate_outfit(message.from_user.id)
+    # Trial gating. user_id обязателен, если message — это callback.message (его автор — бот).
+    user_id = _actor_id(message, user_id)
+    username = message.from_user.username if message.from_user and message.from_user.id == user_id else None
+    await get_or_create_user(user_id, username)
+    allowed, reason = await can_generate_outfit(user_id)
     if not allowed:
-        await record_paywall_hit(message.from_user.id)
-        text, keyboard = await club_paywall(message.from_user.id)
+        await record_paywall_hit(user_id)
+        text, keyboard = await club_paywall(user_id)
         await message.answer(text or reason, reply_markup=keyboard)
         await state.set_state(BotStates.menu)
         return
 
     await message.answer("Подбираю образ…")
 
-    all_items = await get_items(message.from_user.id)
+    all_items = await get_items(user_id)
     if not all_items:
         await message.answer(
             "Гардероб пуст. Добавь верх, низ и обувь — и я соберу первый образ.",
@@ -164,7 +177,7 @@ async def _generate_and_show_outfit(
         occasion=occasion_code,
         season=season,
         count=count,
-        user_id=message.from_user.id,
+        user_id=user_id,
     )
 
     if not outfits:
@@ -183,7 +196,7 @@ async def _generate_and_show_outfit(
 
     # Build file_id → (user_id, item_id) mapping for S3 authorized download
     s3_items: dict[str, tuple[int, int]] = {}
-    tg_user_id = message.from_user.id
+    tg_user_id = user_id
     for item in items:
         iid = item.get("id")
         if iid and item.get("photo_url"):
@@ -240,27 +253,27 @@ async def _generate_and_show_outfit(
     await state.set_state(BotStates.menu)
 
     if shown_count > 0:
-        await increment_outfit_count(message.from_user.id)
+        await increment_outfit_count(user_id)
         # Сохранить образ в историю (последний из показанных)
         if outfits:
             last = outfits[-1]
             history_ids = [fid for fids in last.items.values() for fid in fids if fid]
             try:
-                await save_outfit_to_history(message.from_user.id, history_ids, occasion_code, season)
+                await save_outfit_to_history(user_id, history_ids, occasion_code, season)
             except Exception:
                 logging.exception("Failed to save outfit to history")
         if random.random() < 0.3:
             await message.answer(random.choice(COMPLIMENTS))
 
         # Тизеры для free-пользователей
-        user = await get_or_create_user(message.from_user.id)
+        user = await get_or_create_user(user_id)
         count = user.get("outfit_requests_count", 0) + 1  # +1 т.к. increment ещё не отразился в объекте
 
         # Опрос после каждого 3-го образа
         if count > 0 and count % 3 == 0:
             try:
                 from bot.routers.survey import show_survey_if_eligible
-                await show_survey_if_eligible(message.bot, message.from_user.id)
+                await show_survey_if_eligible(message.bot, user_id)
             except Exception:
                 logging.exception("Failed to show survey after outfit")
 
@@ -750,10 +763,11 @@ async def _generate_and_show_multi_outfits(
     base_item_id: int,
     items: list[dict],
     base_item: dict,
+    user_id: int | None = None,
 ) -> None:
     """Generate 3 outfits around base and display them."""
-    # Trial gating
-    user_id = message.from_user.id if message.from_user else 0
+    # Trial gating. Из callback передают callback.from_user.id: message.from_user там — бот.
+    user_id = _actor_id(message, user_id)
     await get_or_create_user(user_id)
     allowed, reason = await can_generate_outfit(user_id)
     if not allowed:
@@ -797,21 +811,13 @@ async def _generate_and_show_multi_outfits(
     base_cat_emoji = {"onepiece": "👔", "bottom": "👖", "top": "👕", "outerwear": "🧥"}.get(
         normalize_category(base_item.get("category")), "📦"
     )
-    from bot.utils.translate import is_ascii_name, translate_display_name, COLOR_EN_TO_RU
-    base_name = base_item.get("display_name") or base_item.get("type") or "вещь"
-    if is_ascii_name(base_name):
-        base_name = translate_display_name(
-            base_name,
-            primary_color=base_item.get("primary_color"),
-            item_type=base_item.get("type"),
-        ) or base_name
-    base_color = base_item.get("primary_color") or ""
-    if base_color and is_ascii_name(base_color):
-        base_color = COLOR_EN_TO_RU.get(base_color.lower(), base_color)
-    # Skip color prefix if name already contains it
-    if base_color and base_name.lower().startswith(base_color.lower()):
-        base_color = ""
-    await message.answer(f"{base_cat_emoji} Базовая вещь: {base_color} {base_name}".strip())
+    from bot.utils.translate import format_item_with_color
+    base_label = format_item_with_color(
+        base_item.get("display_name") or base_item.get("type"),
+        base_item.get("primary_color") or "",
+        base_item.get("type"),
+    )
+    await message.answer(f"{base_cat_emoji} Базовая вещь: {base_label}".strip())
 
     # Store outfits in state for later pick
     outfits_data = []
@@ -910,6 +916,7 @@ async def base_item_selected(callback: CallbackQuery, state: FSMContext) -> None
         base_item_id=item_id,
         items=filtered_items,
         base_item=base_item,
+        user_id=user_id,
     )
 
 
@@ -959,6 +966,7 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
         base_item_id=base_item["id"],
         items=filtered_items,
         base_item=base_item,
+        user_id=user_id,
     )
 
 
@@ -1212,4 +1220,5 @@ async def action_reroll_same(callback: CallbackQuery, state: FSMContext) -> None
         occasion_code=occasion_code,
         season=season,
         count=1,
+        user_id=callback.from_user.id,
     )

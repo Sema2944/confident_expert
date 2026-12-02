@@ -76,10 +76,87 @@ COLOR_EN_TO_RU: dict[str, str] = {
     "ivory": "слоновая кость", "gold": "золотой", "silver": "серебряный",
     "light blue": "голубой", "dark blue": "тёмно-синий",
     "dark green": "тёмно-зелёный", "light green": "светло-зелёный",
+    "light gray": "светло-серый", "light grey": "светло-серый",
+    "dark gray": "тёмно-серый", "dark grey": "тёмно-серый",
+    "medium gray": "серый", "medium grey": "серый",
+    "heather gray": "меланж", "heather grey": "меланж",
+    "light brown": "светло-коричневый", "dark brown": "тёмно-коричневый",
+    "light pink": "светло-розовый", "dark pink": "тёмно-розовый",
+    "off white": "молочный", "off-white": "молочный",
     "magenta": "пурпурный", "mustard": "горчичный", "mint": "мятный",
     "salmon": "лососевый", "plum": "сливовый", "charcoal": "графитовый",
     "peach": "персиковый", "lilac": "сиреневый",
 }
+
+
+SEASON_RU: dict[str, str] = {
+    "winter": "зима",
+    "demi": "демисезон",
+    "summer": "лето",
+    "all": "все сезоны",
+}
+
+FORMALITY_RU_LABELS: dict[str, str] = {
+    "sport": "спортивный",
+    "casual": "повседневный",
+    "smart": "смарт-кэжуал",
+    "office": "офисный",
+}
+
+
+def translate_color(value: str | None) -> str:
+    """Английское название цвета → русское. Уже русский текст не трогает."""
+    if not value:
+        return ""
+    cleaned = value.strip()
+    return COLOR_EN_TO_RU.get(cleaned.lower(), cleaned)
+
+
+def translate_season(value: str | None) -> str:
+    if not value:
+        return ""
+    cleaned = value.strip()
+    return SEASON_RU.get(cleaned.lower(), cleaned)
+
+
+def translate_formality(value: str | None) -> str:
+    if not value:
+        return ""
+    cleaned = value.strip()
+    mapped = FORMALITY_RU_LABELS.get(cleaned.lower())
+    if mapped:
+        return mapped
+    if cleaned.lower() == "smart casual":
+        return "смарт-кэжуал"
+    return cleaned
+
+
+def color_already_in_name(color: str, name: str) -> bool:
+    """Цвет уже есть в названии, даже если прилагательное другого рода: серый / серые."""
+    shown = translate_color(color).lower().strip()
+    name_l = (name or "").lower()
+    if not shown or not name_l:
+        return False
+    if shown in name_l:
+        return True
+    stem = shown
+    for ending in ("ый", "ий", "ой", "ая", "яя", "ое", "ее", "ые", "ие"):
+        if stem.endswith(ending) and len(stem) - len(ending) >= 4:
+            stem = stem[: -len(ending)]
+            break
+    return len(stem) >= 4 and stem in name_l
+
+
+def format_item_with_color(name: str | None, color: str | None, item_type: str | None = None) -> str:
+    """Название вещи без повторного цвета: «light gray» + «Светло-серые брюки» → «Светло-серые брюки»."""
+    raw_name = (name or item_type or "вещь").strip()
+    shown_name = raw_name
+    if raw_name and is_ascii_name(raw_name):
+        shown_name = translate_display_name(raw_name, primary_color=color, item_type=item_type or raw_name) or raw_name
+    shown_color = translate_color(color)
+    if shown_color and color_already_in_name(shown_color, shown_name):
+        shown_color = ""
+    return f"{shown_color} {shown_name}".strip()
 
 
 def is_ascii_name(text: str) -> bool:
@@ -119,7 +196,26 @@ def translate_display_name(
     if ru_type:
         return ru_type.capitalize()
 
-    # If we got a raw_name that isn't translatable, return as-is
-    if raw_name and raw_name.strip():
-        return raw_name.strip()
+    if raw_name:
+        prefixed = _translate_english_phrase(raw_name.strip())
+        if prefixed:
+            return prefixed
+        if raw_name.strip():
+            return raw_name.strip()
+    return None
+
+
+def _translate_english_phrase(text: str) -> str | None:
+    """«light gray pants» → «Светло-серый брюки», если цвет и тип известны по частям."""
+    lower = text.lower()
+    for color_en in sorted(COLOR_EN_TO_RU, key=len, reverse=True):
+        if lower == color_en:
+            return COLOR_EN_TO_RU[color_en].capitalize()
+        prefix = f"{color_en} "
+        if lower.startswith(prefix):
+            rest = text[len(color_en):].strip()
+            ru_type = EN_TO_RU.get(rest.lower())
+            if not ru_type:
+                return None
+            return f"{COLOR_EN_TO_RU[color_en].capitalize()} {ru_type}"
     return None

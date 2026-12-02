@@ -14,7 +14,7 @@ class FashionTrendService:
     _PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "fashion_trends.txt"
 
     _SEASON_LABELS = {
-        "winter": "зима", "demi": "весна/осень", "summer": "лето", "all": "текущий сезон",
+        "winter": "зима", "demi": "демисезон", "summer": "лето", "all": "текущий сезон",
     }
 
     async def get_trend_digest(self, season: str = "all", year: int | None = None) -> str:
