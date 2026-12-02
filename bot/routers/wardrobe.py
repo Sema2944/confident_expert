@@ -42,7 +42,7 @@ from bot.storage import (
     update_processed_file_id,
 )
 from bot.states import BotStates
-from config.categories import CATEGORY_LABELS_RU, normalize_category
+from config.categories import CATEGORY_LABELS_RU, apply_recognized_category, normalize_category
 from services.ai_analyze_service import AIAnalyzeService, build_russian_item_summary
 from services.wardrobe_analysis_service import analyze_wardrobe_gaps, analyze_wardrobe_gaps_with_actions
 from services.visual_search_service import build_affiliate_link
@@ -659,6 +659,11 @@ async def _process_wardrobe_photo(
     # Сохраняем file_id для дальнейшего использования
     await state.update_data(manual_file_id=file_id, manual_ai_category=category)
 
+    category_notice = None
+    if ai_success:
+        category, category_notice = apply_recognized_category(category, analysis.type)
+        await state.update_data(category=category, manual_ai_category=category)
+
     if ai_success:
         # AI успешно распознал — сохраняем предварительно и предлагаем подтвердить
         item_id = await add_item(
@@ -698,6 +703,8 @@ async def _process_wardrobe_photo(
             logging.exception("S3 upload failed, continuing without S3")
 
         summary = build_russian_item_summary(category=category, analysis=analysis)
+        if category_notice:
+            summary = f"{category_notice}\n\n{summary}"
 
         if analysis.photo_quality == "poor":
             await message.answer(
@@ -712,11 +719,9 @@ async def _process_wardrobe_photo(
             cat_label = CATEGORY_LABELS_RU.get(category, "")
             parts = cat_label.split(" ", 1)
             cat_emoji = parts[0] if len(parts) == 2 else ""
-            type_name = (
-                analysis.type
-                if analysis.type and analysis.type != "unknown"
-                else (parts[1] if len(parts) == 2 else cat_label)
-            )
+            from bot.utils.translate import translate_item_type
+            translated_type = translate_item_type(analysis.type)
+            type_name = translated_type or (parts[1] if len(parts) == 2 else cat_label)
             display_type = f"{cat_emoji} {type_name}".strip()
 
             photo_img = Image.open(BytesIO(image_bytes))

@@ -17,12 +17,17 @@ from services.subscription_service import can_generate_outfit, get_or_create_use
 from config.categories import normalize_category
 from bot.states import BotStates
 from services.image_service import ImageService
-from services.outfit_generation_service import OutfitResult, OutfitService
+from services.outfit_generation_service import (
+    ADD_TOP_MESSAGE,
+    OutfitResult,
+    OutfitService,
+    outfit_requirement_messages,
+)
 from services.outfit_service import OutfitImageService
 from services.outfit_visualization_service import describe_items_for_mannequin, generate_mannequin_image
 from services.visual_search_service import STORES, build_affiliate_link
 from bot.utils.retry import safe_answer_photo
-from bot.utils.translate import COLOR_EN_TO_RU, EN_TO_RU, is_ascii_name
+from bot.utils.translate import is_ascii_name, translate_color, translate_item_type
 
 router = Router()
 outfit_service = OutfitService()
@@ -149,26 +154,10 @@ async def _generate_and_show_outfit(
     else:
         items = all_items
 
-    categories_present = {item.get("category") for item in items}
-    has_full_outfit = (
-        ("top" in categories_present and "bottom" in categories_present)
-        or "onepiece" in categories_present
-    ) and "shoes" in categories_present
-
-    if not has_full_outfit:
-        missing = []
-        if "shoes" not in categories_present:
-            missing.append("обувь")
-        if "onepiece" not in categories_present:
-            if "top" not in categories_present:
-                missing.append("верх")
-            if "bottom" not in categories_present:
-                missing.append("низ")
-        await message.answer(
-            f"Для образа не хватает: {', '.join(missing)}.\n"
-            "Добавь — и я сразу соберу первый вариант.",
-            reply_markup=menu_keyboard(),
-        )
+    blockers, shoes_note = outfit_requirement_messages(items)
+    if blockers:
+        lines = blockers + ([shoes_note] if shoes_note else [])
+        await message.answer("\n".join(lines), reply_markup=menu_keyboard())
         await state.set_state(BotStates.menu)
         return
 
@@ -181,10 +170,10 @@ async def _generate_and_show_outfit(
     )
 
     if not outfits:
-        await message.answer(
-            "Не удалось собрать образы: добавьте обувь и базовые категории (верх/низ или цельный образ).",
-            reply_markup=menu_keyboard(),
-        )
+        lines = list(blockers)
+        if shoes_note:
+            lines.append(shoes_note)
+        await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
         await state.set_state(BotStates.menu)
         return
 
@@ -262,6 +251,8 @@ async def _generate_and_show_outfit(
                 await save_outfit_to_history(user_id, history_ids, occasion_code, season)
             except Exception:
                 logging.exception("Failed to save outfit to history")
+        if shoes_note:
+            await message.answer(shoes_note)
         if random.random() < 0.3:
             await message.answer(random.choice(COMPLIMENTS))
 
@@ -777,6 +768,13 @@ async def _generate_and_show_multi_outfits(
         await state.set_state(BotStates.menu)
         return
 
+    blockers, shoes_note = outfit_requirement_messages(items)
+    if blockers:
+        lines = blockers + ([shoes_note] if shoes_note else [])
+        await message.answer("\n".join(lines), reply_markup=menu_keyboard())
+        await state.set_state(BotStates.menu)
+        return
+
     await message.answer("Подбираю 3 образа…")
 
     outfits = await outfit_service.generate_outfits_around_base(
@@ -789,10 +787,10 @@ async def _generate_and_show_multi_outfits(
     )
 
     if not outfits:
-        await message.answer(
-            "Не удалось собрать образы вокруг этой вещи. Попробуй другую базу или добавь больше вещей.",
-            reply_markup=menu_keyboard(),
-        )
+        lines = list(blockers)
+        if shoes_note:
+            lines.append(shoes_note)
+        await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
         await state.set_state(BotStates.menu)
         return
 
@@ -864,6 +862,8 @@ async def _generate_and_show_multi_outfits(
 
     if len(outfits) < 3:
         await message.answer(f"Показано {len(outfits)} из 3 — добавь больше вещей для разнообразия.")
+    if shoes_note:
+        await message.answer(shoes_note)
 
 
 @router.callback_query(F.data.startswith("base:item:"))
@@ -1067,8 +1067,8 @@ async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         if display and not is_ascii_name(display):
             label = display
         else:
-            ru_type = EN_TO_RU.get(item_type.lower(), item_type) if item_type else ""
-            ru_color = COLOR_EN_TO_RU.get(color.lower(), color) if color else ""
+            ru_type = translate_item_type(item_type) if item_type else ""
+            ru_color = translate_color(color) if color else ""
             if ru_color and ru_type:
                 label = f"{ru_color} {ru_type}"
             else:

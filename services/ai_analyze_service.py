@@ -6,9 +6,7 @@ import logging
 from config.categories import CATEGORY_LABELS_RU
 from config.settings import settings
 from services.ai_http import ai_async_client
-from bot.utils.translate import (
-    EN_TO_RU, COLOR_EN_TO_RU, is_cyrillic, translate_color, translate_display_name,
-)
+from bot.utils.translate import translate_color, translate_display_name, translate_item_type
 
 
 @dataclass
@@ -216,7 +214,7 @@ def build_russian_item_summary(category: str, analysis: ItemAnalysis) -> str:
 
     item_type = analysis.type
     if item_type and item_type != "unknown":
-        ru_type = EN_TO_RU.get(item_type.lower(), item_type)
+        ru_type = translate_item_type(item_type) or item_type
         lines.append(f"• Тип: {ru_type}")
 
     color = analysis.primary_color
