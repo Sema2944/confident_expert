@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from io import BytesIO
 
@@ -48,6 +49,115 @@ from services.visual_search_service import build_affiliate_link
 from bot.utils.retry import safe_answer_photo
 
 router = Router()
+
+# Кнопки, которые на шаге цены не являются числом и должны выйти из ввода.
+_PRICE_ESCAPE_TEXTS = {
+    "🏠 Меню",
+    "✨ Собрать образ",
+    "📸 Добавить вещь",
+    "📥 Загрузить",
+    "Загрузить",
+    "📥 Добавить вещь",
+    "📸 Добавить вещь",
+    "⚙️ Ещё",
+    "👗 Мой гардероб",
+    "🧺 Мой гардероб",
+    "🧺 Гардероб",
+    "💊 Капсулы",
+    "🔥 Тренды",
+    "💎 Подписка",
+    "💳 Подписка",
+    "Подписка",
+    "👕 Верх",
+    "👖 Низ",
+    "🧥 Верхняя одежда",
+    "👟 Обувь",
+    "🧢 Аксессуары",
+    "👔 Цельный образ",
+    "🏢 Работа/офис",
+    "💼 Собеседование",
+    "💕 Свидание",
+    "🎉 Вечеринка",
+    "🚶 Прогулка",
+    "🏃 Спорт",
+}
+
+
+def _is_price_escape(text: str | None) -> bool:
+    raw = (text or "").strip()
+    if raw in _PRICE_ESCAPE_TEXTS:
+        return True
+    lowered = raw.lower()
+    return lowered.startswith("/start") or lowered == "/menu" or lowered.startswith("/menu@")
+
+
+async def _leave_price_prompt(message: Message, state: FSMContext) -> None:
+    """Меню, /start и кнопки навигации сбрасывают вопрос «Укажите цену»."""
+    await state.set_state(BotStates.menu)
+    await state.update_data(editing_price_item_id=None)
+    await message.answer("Главное меню:", reply_markup=menu_keyboard())
+
+
+# Альбом Telegram приходит пачкой отдельных сообщений с одним media_group_id.
+_ALBUM_WAIT_SEC = 0.8
+_album_batches: dict[str, dict] = {}
+
+
+def _album_group_id(message: Message) -> str | None:
+    group_id = getattr(message, "media_group_id", None)
+    if isinstance(group_id, str) and group_id:
+        return group_id
+    return None
+
+
+async def _enqueue_album_photo(message: Message, state: FSMContext, file_id: str) -> None:
+    """Собрать фото альбома и обработать каждое как отдельную вещь одной категории."""
+    group_id = _album_group_id(message)
+    if not group_id:
+        await _process_wardrobe_photo(message, state, file_id)
+        return
+    key = f"{message.from_user.id}:{group_id}"
+    bucket = _album_batches.get(key)
+    if bucket is None:
+        bucket = {"ids": [], "message": message, "state": state}
+        _album_batches[key] = bucket
+        bucket["task"] = asyncio.create_task(_flush_album(key))
+    if file_id not in bucket["ids"]:
+        bucket["ids"].append(file_id)
+
+
+async def _flush_album(key: str) -> None:
+    await asyncio.sleep(_ALBUM_WAIT_SEC)
+    bucket = _album_batches.pop(key, None)
+    if not bucket:
+        return
+    message = bucket["message"]
+    state = bucket["state"]
+    file_ids = list(bucket["ids"])
+    data = await state.get_data()
+    category = data.get("category")
+    if not category:
+        pending = list(data.get("pending_album_file_ids") or [])
+        single = data.get("pending_photo_file_id")
+        if single and single not in pending:
+            pending.append(single)
+        for file_id in file_ids:
+            if file_id not in pending:
+                pending.append(file_id)
+        await state.update_data(pending_album_file_ids=pending, pending_photo_file_id=None)
+        await state.set_state(BotStates.upload_category)
+        await message.answer(
+            "Фото получила. Выбери категорию — добавлю каждое фото отдельной вещью.",
+            reply_markup=category_keyboard(),
+        )
+        return
+    for file_id in file_ids:
+        await _process_wardrobe_photo(message, state, file_id, album=True)
+    await state.set_state(BotStates.upload_photos)
+    await message.answer(
+        f"Добавила {len(file_ids)} фото в выбранную категорию. Можно прислать ещё.",
+        reply_markup=photo_upload_keyboard(),
+    )
 
 
 class WardrobeRenamePending(Filter):
@@ -118,7 +228,7 @@ _SEASON_SHORT_RU = {
     "winter": "зима", "demi": "демисезон", "summer": "лето", "all": "все сезоны",
 }
 _FORMALITY_SHORT_RU = {
-    "sport": "спортивный", "casual": "повседневный", "smart": "smart casual", "office": "офисный",
+    "sport": "спортивный", "casual": "повседневный", "smart": "смарт-кэжуал", "office": "офисный",
 }
 
 
@@ -393,6 +503,9 @@ async def _render_wardrobe_page(message: Message, user_id: int, category: str | 
 async def photo_without_category(message: Message, state: FSMContext) -> None:
     """Фото сразу после /start или из меню: сначала спрашиваем категорию."""
     file_id = message.photo[-1].file_id
+    if _album_group_id(message):
+        await _enqueue_album_photo(message, state, file_id)
+        return
     await state.update_data(pending_photo_file_id=file_id)
     await state.set_state(BotStates.upload_category)
     await message.answer(
@@ -403,7 +516,11 @@ async def photo_without_category(message: Message, state: FSMContext) -> None:
 
 @router.message(BotStates.upload_category, F.photo)
 async def photo_while_choosing_category(message: Message, state: FSMContext) -> None:
-    await state.update_data(pending_photo_file_id=message.photo[-1].file_id)
+    file_id = message.photo[-1].file_id
+    if _album_group_id(message):
+        await _enqueue_album_photo(message, state, file_id)
+        return
+    await state.update_data(pending_photo_file_id=file_id)
     await message.answer(
         "Фото обновила. Теперь выбери категорию кнопкой ниже.",
         reply_markup=category_keyboard(),
@@ -435,11 +552,22 @@ async def set_category(message: Message, state: FSMContext) -> None:
         )
         return
     data = await state.get_data()
+    pending_ids = list(data.get("pending_album_file_ids") or [])
     pending_photo = data.get("pending_photo_file_id")
-    await state.update_data(category=category, pending_photo_file_id=None)
+    if pending_photo and pending_photo not in pending_ids:
+        pending_ids.insert(0, pending_photo)
+    await state.update_data(category=category, pending_photo_file_id=None, pending_album_file_ids=None)
     await state.set_state(BotStates.upload_photos)
-    if pending_photo:
-        await _process_wardrobe_photo(message, state, pending_photo)
+    if pending_ids:
+        album = len(pending_ids) > 1
+        for file_id in pending_ids:
+            await _process_wardrobe_photo(message, state, file_id, album=album)
+        if album:
+            await state.set_state(BotStates.upload_photos)
+            await message.answer(
+                f"Добавила {len(pending_ids)} фото в выбранную категорию. Можно прислать ещё.",
+                reply_markup=photo_upload_keyboard(),
+            )
         return
 
     items = await get_items(message.from_user.id)
@@ -465,10 +593,19 @@ async def set_category(message: Message, state: FSMContext) -> None:
 
 @router.message(BotStates.upload_photos, F.photo)
 async def upload_photo(message: Message, state: FSMContext) -> None:
-    await _process_wardrobe_photo(message, state, message.photo[-1].file_id)
+    file_id = message.photo[-1].file_id
+    if _album_group_id(message):
+        await _enqueue_album_photo(message, state, file_id)
+        return
+    await _process_wardrobe_photo(message, state, file_id)
 
 
-async def _process_wardrobe_photo(message: Message, state: FSMContext, file_id: str) -> None:
+async def _process_wardrobe_photo(
+    message: Message,
+    state: FSMContext,
+    file_id: str,
+    album: bool = False,
+) -> None:
     data = await state.get_data()
     category = data.get("category")
     if not category:
@@ -599,6 +736,14 @@ async def _process_wardrobe_photo(message: Message, state: FSMContext, file_id: 
             logging.exception("Item card generation failed, sending text fallback")
             await message.answer(summary, reply_markup=confirm_ai_keyboard())
     else:
+        if album:
+            await add_item(
+                user_id=message.from_user.id,
+                category=category,
+                telegram_file_id=file_id,
+            )
+            await state.set_state(BotStates.upload_photos)
+            return
         # AI не распознал — сразу каскад ручной классификации
         await message.answer(
             "Не удалось распознать вещь автоматически.\n"
@@ -735,6 +880,9 @@ async def manual_formality_selected(callback: CallbackQuery, state: FSMContext) 
 @router.message(BotStates.manual_enter_price, F.text)
 async def manual_price_entered(message: Message, state: FSMContext) -> None:
     """Шаг 6: введена цена → сохранить вещь."""
+    if _is_price_escape(message.text):
+        await _leave_price_prompt(message, state)
+        return
     price_text = (message.text or "").strip().replace(" ", "").replace("₽", "").replace("р", "")
     try:
         price = max(0, int(price_text))
@@ -971,6 +1119,9 @@ async def request_set_price(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(BotStates.editing_price, F.text)
 async def handle_price_input(message: Message, state: FSMContext) -> None:
+    if _is_price_escape(message.text):
+        await _leave_price_prompt(message, state)
+        return
     price_text = (message.text or "").strip().replace(" ", "").replace("₽", "").replace("р", "")
     try:
         price = max(0, int(price_text))
@@ -1084,6 +1235,7 @@ async def quick_first_outfit(callback: CallbackQuery, state: FSMContext) -> None
         state=state,
         occasion_code="casual",
         season=season,
+        user_id=callback.from_user.id,
     )
 
 

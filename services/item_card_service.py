@@ -27,7 +27,7 @@ class ItemCardService:
     FORMALITY_LABELS: dict[str, str] = {
         "casual": "Повседневный",
         "office": "Офисный",
-        "smart": "Smart casual",
+        "smart": "Смарт-кэжуал",
         "sport": "Спортивный",
     }
 
@@ -99,7 +99,9 @@ class ItemCardService:
         y += 52
 
         # Color + style
-        color_str = color if color and color not in ("unknown", "") else ""
+        from bot.utils.translate import translate_color
+        raw_color = color if color and color not in ("unknown", "") else ""
+        color_str = translate_color(raw_color) if raw_color else ""
         style_str = self.FORMALITY_LABELS.get(style or "", "")
         if color_str and style_str:
             chars_line = f"● {color_str} · {style_str}"

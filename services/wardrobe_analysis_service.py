@@ -6,7 +6,7 @@ _SEASON_RU = {
     "winter": "зима", "demi": "демисезон", "summer": "лето", "all": "все сезоны",
 }
 _FORMALITY_RU = {
-    "sport": "спортивный", "casual": "повседневный", "smart": "smart casual", "office": "офисный",
+    "sport": "спортивный", "casual": "повседневный", "smart": "смарт-кэжуал", "office": "офисный",
 }
 
 
