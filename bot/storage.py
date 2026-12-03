@@ -714,16 +714,14 @@ async def add_item(
 
 
 def _build_item_payload(row: dict) -> dict[str, str | int | None]:
-    from bot.utils.translate import is_ascii_name, translate_display_name
+    from bot.utils.translate import format_colored_item_name
 
     metadata = json.loads(row["metadata_json"])
+
     display_name = row.get("display_name") or ""
-    if display_name and is_ascii_name(display_name):
-        display_name = translate_display_name(
-            display_name,
-            primary_color=metadata.get("primary_color"),
-            item_type=metadata.get("type"),
-        ) or display_name
+    source_name = display_name or metadata.get("type") or ""
+    if source_name:
+        display_name = format_colored_item_name(metadata.get("primary_color"), source_name) or display_name
     return {
         "id": row["id"],
         "category": row["category"],

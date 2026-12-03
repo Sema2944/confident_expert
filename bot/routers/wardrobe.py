@@ -209,18 +209,20 @@ def _confirm_delete_keyboard(item_id: int) -> InlineKeyboardMarkup:
 
 
 def _item_title(item: dict[str, str | int | None]) -> str:
-    display_name = item.get("display_name")
-    if isinstance(display_name, str) and display_name.strip():
-        return display_name.strip()
+    from bot.utils.translate import format_colored_item_name, translate_color
 
-    item_type = (item.get("type") or "unknown").strip()
-    primary_color = (item.get("primary_color") or "unknown").strip()
-    if item_type != "unknown" and primary_color != "unknown":
-        return f"{primary_color} {item_type}"
-    if item_type != "unknown":
-        return item_type
-    if primary_color != "unknown":
-        return primary_color
+    display_name = item.get("display_name")
+    item_type = str(item.get("type") or "").strip()
+    primary_color = str(item.get("primary_color") or "").strip()
+    color = "" if primary_color.lower() == "unknown" else primary_color
+    if isinstance(display_name, str) and display_name.strip():
+        return format_colored_item_name(color, display_name.strip()) or display_name.strip()
+    if item_type and item_type.lower() != "unknown":
+        titled = format_colored_item_name(color, item_type)
+        if titled:
+            return titled
+    if color:
+        return translate_color(color) or color
     return "вещь без названия"
 
 
@@ -388,11 +390,16 @@ def _wardrobe_page_keyboard(category: str | None, page: int, total: int) -> Inli
 
 def _item_line(idx: int, item: dict) -> str:
     """Одна строка вещи в текстовом списке."""
+    from bot.utils.translate import color_already_in_name, translate_color
+
     title = _item_title(item)
-    color = item.get("primary_color") or ""
+    raw_color = str(item.get("primary_color") or "")
+    color = translate_color(raw_color) if raw_color and raw_color.lower() != "unknown" else ""
+    if color and color_already_in_name(raw_color or color, title):
+        color = ""
     formality = _FORMALITY_SHORT_RU.get(str(item.get("formality") or ""), "")
     season = _SEASON_SHORT_RU.get(str(item.get("season") or ""), "")
-    parts = [p for p in [color, formality, season] if p and p != "unknown"]
+    parts = [p for p in [color, formality, season] if p and str(p).lower() != "unknown"]
     detail = " · ".join(parts)
     suffix = f" — {detail}" if detail else ""
     return f"{idx}. {title}{suffix}"
@@ -665,6 +672,46 @@ async def _process_wardrobe_photo(
         await state.update_data(category=category, manual_ai_category=category)
 
     if ai_success:
+        from bot.utils.item_similarity import find_similar_item
+        from bot.utils.translate import format_colored_item_name
+
+        if not (await state.get_data()).get("duplicate_confirmed"):
+            existing = await get_items(message.from_user.id)
+            match = find_similar_item(existing, {
+                "category": category,
+                "type": analysis.type,
+                "primary_color": analysis.primary_color,
+                "display_name": analysis.display_name,
+            })
+            if match:
+                title = format_colored_item_name(
+                    str(match.get("primary_color") or ""),
+                    str(match.get("display_name") or match.get("type") or "вещь"),
+                )
+                await state.update_data(pending_duplicate={
+                    "kind": "ai",
+                    "file_id": file_id,
+                    "category": category,
+                    "category_notice": category_notice,
+                    "type": analysis.type,
+                    "display_name": analysis.display_name,
+                    "primary_color": analysis.primary_color,
+                    "secondary_color": analysis.secondary_color,
+                    "pattern": analysis.pattern,
+                    "season": analysis.season,
+                    "formality": analysis.formality,
+                    "gender_hint": analysis.gender_hint,
+                    "photo_quality": analysis.photo_quality,
+                })
+                await message.answer(
+                    f"Похоже, такая вещь уже есть: «{title}». Добавить ещё одну?",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="Добавить всё равно", callback_data="dup:add"),
+                        InlineKeyboardButton(text="Не добавлять", callback_data="dup:skip"),
+                    ]]),
+                )
+                return
+        await state.update_data(duplicate_confirmed=False, pending_duplicate=None)
         # AI успешно распознал — сохраняем предварительно и предлагаем подтвердить
         item_id = await add_item(
             user_id=message.from_user.id,
@@ -756,6 +803,83 @@ async def _process_wardrobe_photo(
             reply_markup=manual_category_keyboard(),
         )
         await state.set_state(BotStates.manual_select_category)
+
+
+@router.callback_query(F.data == "dup:skip")
+async def duplicate_skip(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    await state.update_data(pending_duplicate=None, duplicate_confirmed=False)
+    await callback.message.answer("Хорошо, вторую такую не добавляю.", reply_markup=after_upload_keyboard())
+    await state.set_state(BotStates.upload_photos)
+
+
+@router.callback_query(F.data == "dup:add")
+async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    data = await state.get_data()
+    pending = data.get("pending_duplicate") or {}
+    await state.update_data(duplicate_confirmed=True, pending_duplicate=None)
+    if pending.get("kind") == "manual":
+        await state.set_state(BotStates.manual_enter_price)
+
+        class _PriceReply:
+            def __init__(self) -> None:
+                self.from_user = callback.from_user
+                self.text = str(pending.get("price") or 0)
+                self.bot = callback.message.bot
+
+            async def answer(self, *args, **kwargs):
+                return await callback.message.answer(*args, **kwargs)
+
+        await manual_price_entered(_PriceReply(), state)
+        return
+    if pending.get("kind") != "ai":
+        await callback.message.answer("Не нашла, что добавлять.", reply_markup=after_upload_keyboard())
+        return
+    from services.ai_analyze_service import ItemAnalysis
+
+    analysis = ItemAnalysis()
+    for field in (
+        "type", "display_name", "primary_color", "secondary_color", "pattern",
+        "season", "formality", "gender_hint", "photo_quality",
+    ):
+        setattr(analysis, field, pending.get(field))
+    file_id = str(pending.get("file_id") or "")
+    category = str(pending.get("category") or "top")
+    item_id = await add_item(
+        user_id=callback.from_user.id,
+        category=category,
+        telegram_file_id=file_id,
+    )
+    await update_item_metadata(
+        user_id=callback.from_user.id,
+        item_id=item_id,
+        metadata={
+            "type": analysis.type or "unknown",
+            "primary_color": analysis.primary_color or "unknown",
+            "secondary_color": analysis.secondary_color or "unknown",
+            "pattern": analysis.pattern or "unknown",
+            "season": analysis.season or "unknown",
+            "formality": analysis.formality or "unknown",
+            "gender_hint": analysis.gender_hint or "unknown",
+        },
+    )
+    if analysis.display_name:
+        await update_display_name(
+            user_id=callback.from_user.id,
+            item_id=item_id,
+            display_name=analysis.display_name,
+        )
+    await state.update_data(ai_saved_item_id=item_id, duplicate_confirmed=False)
+    summary = build_russian_item_summary(category=category, analysis=analysis)
+    notice = pending.get("category_notice")
+    if notice:
+        summary = f"{notice}\n\n{summary}"
+    await callback.message.answer(summary, reply_markup=confirm_ai_keyboard())
 
 
 @router.callback_query(F.data == "ai_confirm")
@@ -908,6 +1032,37 @@ async def manual_price_entered(message: Message, state: FSMContext) -> None:
         await state.set_state(BotStates.menu)
         return
 
+    from bot.utils.item_similarity import find_similar_item
+    from bot.utils.translate import format_colored_item_name
+
+    display_name = format_colored_item_name(color, subcategory) if subcategory else None
+    if not data.get("duplicate_confirmed"):
+        existing = await get_items(message.from_user.id)
+        match = find_similar_item(existing, {
+            "category": category,
+            "type": subcategory,
+            "primary_color": color,
+            "display_name": display_name,
+        })
+        if match:
+            title = format_colored_item_name(
+                str(match.get("primary_color") or color or ""),
+                str(match.get("display_name") or subcategory or "вещь"),
+            )
+            await state.update_data(pending_duplicate={
+                "kind": "manual",
+                "price": price,
+            })
+            await message.answer(
+                f"Похоже, такая вещь уже есть: «{title}». Добавить ещё одну?",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="Добавить всё равно", callback_data="dup:add"),
+                    InlineKeyboardButton(text="Не добавлять", callback_data="dup:skip"),
+                ]]),
+            )
+            return
+    await state.update_data(duplicate_confirmed=False, pending_duplicate=None)
+
     item_id = await add_item(
         user_id=message.from_user.id,
         category=category,
@@ -916,7 +1071,7 @@ async def manual_price_entered(message: Message, state: FSMContext) -> None:
         primary_color=color,
         season=season,
         formality=formality,
-        display_name=f"{color} {subcategory}" if color and subcategory else subcategory,
+        display_name=display_name,
         price=price,
     )
 

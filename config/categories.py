@@ -164,6 +164,9 @@ ITEM_TYPE_CATEGORY.update(_typed(
     "mules", "slides", "slippers", "oxfords", "oxford", "derby", "pumps",
     "chelsea boots", "running shoes", "trainers", "flip flops", "espadrilles",
     "ugg boots", "uggs", "shoes", "shoe",
+    "кроссовки", "ботинки", "ботильоны", "сапоги", "лоферы", "туфли",
+    "сандалии", "балетки", "мюли", "шлёпанцы", "тапочки", "оксфорды",
+    "слипоны", "берцы", "лодочки", "челси", "угги", "вьетнамки", "эспадрильи",
 ))
 ITEM_TYPE_CATEGORY.update(_typed(
     "accessory",

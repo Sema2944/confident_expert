@@ -51,9 +51,10 @@ async def find_similar_item(callback: CallbackQuery) -> None:
     search_data = await describe_item_for_search(callback.message.bot, str(file_id))
     if not search_data:
         # Fallback — используем данные из карточки
+        from bot.utils.translate import format_colored_item_name
         item_type = item.get("type", "")
         color = item.get("primary_color", "")
-        query = f"{color} {item_type}".strip() or "одежда"
+        query = format_colored_item_name(color, item.get("display_name") or item_type) or "одежда"
         search_data = {"search_query_ru": query}
 
     results = build_search_results(search_data)

@@ -112,6 +112,14 @@ def openai_image_payload(model: str, prompt: str) -> dict:
     if len(text) > _MAX_PROMPT_LENGTH:
         logger.warning("Truncating image prompt from %d to %d chars", len(text), _MAX_PROMPT_LENGTH)
         text = text[:_MAX_PROMPT_LENGTH]
+    if "flux" in kind:
+        return {
+            "model": name,
+            "prompt": text,
+            "n": 1,
+            "resolution": "1K",
+            "aspect_ratio": "1:1",
+        }
     if kind.startswith("dall-e-3"):
         size = "1792x1024"
     elif kind.startswith("dall-e-2"):
