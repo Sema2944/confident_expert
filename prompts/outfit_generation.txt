@@ -20,9 +20,10 @@ Context:
 
 Important occasion rules:
 
-1) work_office:
+1) work_office and interview:
 - Aim for neat, structured, office-appropriate looks.
 - Avoid sport items if there is any non-sport alternative.
+- Do not use leggings, joggers, sweatpants or shorts for work_office or interview.
 - Should look "put together" and professional.
 
 2) going_out:

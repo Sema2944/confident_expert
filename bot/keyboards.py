@@ -367,11 +367,15 @@ def base_item_select_keyboard(items: list[dict], occasion: str) -> InlineKeyboar
 
 
 def outfit_choice_keyboard(count: int) -> InlineKeyboardMarkup:
-    """Buttons 1/2/3 + Купить + Другая база + Меню."""
+    """Цифры, визуализация каждого образа, купить, другая база, меню."""
     num_row = []
+    viz_row = []
     for i in range(1, count + 1):
         num_row.append(InlineKeyboardButton(text=f"{i}\u20e3", callback_data=f"outfit:pick:{i}"))
+        viz_row.append(InlineKeyboardButton(text=f"✨{i}", callback_data=f"outfit:visualize:{i}"))
     rows = [num_row]
+    if viz_row:
+        rows.append(viz_row)
     rows.append([
         InlineKeyboardButton(text="🛒 Купить образ", callback_data="outfit:buy"),
     ])

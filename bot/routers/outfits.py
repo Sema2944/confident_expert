@@ -21,6 +21,8 @@ from services.outfit_generation_service import (
     ADD_TOP_MESSAGE,
     OutfitResult,
     OutfitService,
+    is_office_forbidden_bottom,
+    is_shoe_item,
     outfit_requirement_messages,
 )
 from services.outfit_service import OutfitImageService
@@ -317,11 +319,12 @@ def _build_why_text(
     colors = []
     for details in items_details.values():
         color = (details.get("primary_color") or "").strip()
-        if color and color != "unknown":
-            colors.append(color)
+        if color and color.lower() != "unknown":
+            shown = translate_color(color) or color
+            colors.append(shown)
 
-    neutral = [c for c in colors if c.lower() in _NEUTRAL_COLORS]
-    accent = [c for c in colors if c.lower() not in _NEUTRAL_COLORS]
+    neutral = [c for c in colors if c.lower() in _NEUTRAL_COLORS or translate_color(c).lower() in _NEUTRAL_COLORS]
+    accent = [c for c in colors if c not in neutral]
 
     if neutral and accent:
         parts.append(
@@ -541,6 +544,39 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         logging.exception("Failed to handle outfit reroll callback")
 
 
+def payload_for_multi_visualize(multi_outfits: list, number: int) -> tuple[dict, str] | None:
+    """Образ N из выдачи, без лайка и без подмены выбранного номера."""
+    if number < 1 or number > len(multi_outfits or []):
+        return None
+    chosen = multi_outfits[number - 1] or {}
+    payload = chosen.get("items_payload") or {}
+    if not payload:
+        return None
+    return payload, chosen.get("image_prompt") or ""
+
+
+@router.callback_query(F.data.regexp(r"^outfit:visualize:\d+$"))
+async def visualize_outfit_from_list(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    number = int(callback.data.rsplit(":", 1)[1])
+    data = await state.get_data()
+    resolved = payload_for_multi_visualize(data.get("multi_outfits") or [], number)
+    if not resolved:
+        await callback.message.answer("Не вижу этот образ для визуализации.")
+        return
+    items_payload, image_prompt = resolved
+    await state.update_data(
+        last_outfit_items_payload=items_payload,
+        last_image_prompt=image_prompt,
+    )
+    await visualize_outfit(callback, state)
+
+
 @router.callback_query(F.data == "outfit:visualize")
 async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
     try:
@@ -721,10 +757,15 @@ async def _show_base_selection(message: Message, state: FSMContext, occasion: st
         return
 
     # Filter to key base categories: onepiece, bottom, top, outerwear
-    base_candidates = [
-        it for it in items
-        if normalize_category(it.get("category")) in ("onepiece", "bottom", "top", "outerwear")
-    ]
+    base_candidates = []
+    for it in items:
+        if is_shoe_item(it):
+            continue
+        if normalize_category(it.get("category")) not in ("onepiece", "bottom", "top", "outerwear"):
+            continue
+        if occasion in ("work_office", "interview") and is_office_forbidden_bottom(it):
+            continue
+        base_candidates.append(it)
     if not base_candidates:
         # Fallback: generate single outfit without base selection
         from datetime import date
@@ -953,7 +994,7 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
     else:
         filtered_items = items
 
-    base_item = outfit_service.pick_base_item(filtered_items, season)
+    base_item = outfit_service.pick_base_item(filtered_items, season, occasion=occasion)
     if not base_item:
         await callback.message.answer("Не удалось выбрать базовую вещь.", reply_markup=menu_keyboard())
         return
@@ -1064,16 +1105,8 @@ async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         item_type = detail.get("type") or ""
         color = detail.get("primary_color") or ""
 
-        if display and not is_ascii_name(display):
-            label = display
-        else:
-            ru_type = translate_item_type(item_type) if item_type else ""
-            ru_color = translate_color(color) if color else ""
-            if ru_color and ru_type:
-                label = f"{ru_color} {ru_type}"
-            else:
-                label = ru_type or ru_color or display or cat
-            label = label.strip()
+        from bot.utils.translate import format_colored_item_name
+        label = format_colored_item_name(color, display or item_type) or cat
 
         if not label:
             label = cat

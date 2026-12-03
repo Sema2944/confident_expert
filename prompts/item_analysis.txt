@@ -24,7 +24,8 @@ Return JSON in EXACT format:
 Rules:
 - category must be one of the allowed enum values.
 - type should be short and generic in English (e.g., "blazer", "turtleneck", "jeans", "sneakers", "handbag").
-- display_name should be a short human-readable name in RUSSIAN (e.g., "Белая футболка", "Чёрные джинсы", "Кожаная куртка"). Combine color + type in Russian.
+- display_name should be a short human-readable name in RUSSIAN (e.g., "Белая футболка", "Чёрные джинсы", "Кожаная куртка"). Combine color + type in Russian. Agree the adjective with the noun and capitalize only the first word.
+- primary_color: pale, light, sky, baby, powder or ice blue must be "light blue" (голубой), never plain "blue". Medium or dark blue, royal, indigo and navy are "blue" or "navy". Do not call a light-blue item just "blue".
 - Do NOT guess brands.
 - If the image is ambiguous, prefer "unknown" rather than inventing details.
 - If the item looks usable by any gender, set gender_hint to "unisex".

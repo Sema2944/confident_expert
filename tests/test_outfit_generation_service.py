@@ -1,9 +1,13 @@
+import json
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from services.outfit_generation_service import (
     OutfitService,
     _color_compatibility_score,
     _filter_items_for_context,
+    _payload_is_valid,
+    outfit_core_fingerprint,
 )
 
 
@@ -295,6 +299,255 @@ class BaseOutfitTests(unittest.IsolatedAsyncioTestCase):
         ]
         base = OutfitService.pick_base_item(items)
         self.assertIsNone(base)
+
+
+def _piece(item_id: int, category: str, file_id: str, **extra) -> dict:
+    item = {
+        "id": item_id,
+        "category": category,
+        "telegram_file_id": file_id,
+        "primary_color": extra.pop("primary_color", "black"),
+        "season": "all",
+        "formality": extra.pop("formality", "casual"),
+    }
+    item.update(extra)
+    return item
+
+
+class _AiClient:
+    def __init__(self, content: str):
+        self.content = content
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def post(self, url, headers=None, json=None):
+        return self
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"choices": [{"message": {"content": self.content}}]}
+
+
+class OutfitQualityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_three_outfits_around_one_base_have_different_cores(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "bottom", "bottom-1", type="pants"),
+            _piece(2, "top", "top-1", primary_color="white", type="shirt"),
+            _piece(3, "top", "top-2", primary_color="black", type="shirt"),
+            _piece(4, "top", "top-3", primary_color="gray", type="shirt"),
+            _piece(5, "shoes", "shoe-1", primary_color="black", type="loafers"),
+            _piece(6, "shoes", "shoe-2", primary_color="white", type="loafers"),
+            _piece(7, "shoes", "shoe-3", primary_color="brown", type="loafers"),
+        ]
+        outfits = await service.generate_outfits_around_base(
+            items=items, base_item_id=1, occasion="casual", season="all", count=3,
+        )
+        self.assertEqual(len(outfits), 3)
+        cores = [outfit_core_fingerprint(outfit.items) for outfit in outfits]
+        self.assertEqual(len(set(cores)), 3)
+        for outfit in outfits:
+            self.assertIn("bottom-1", outfit.items["bottom"])
+            self.assertLessEqual(len(outfit.items["shoes"]), 1)
+
+    async def test_exclude_file_ids_skips_the_same_core_when_another_exists(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "top", "top-1", type="shirt"),
+            _piece(2, "top", "top-2", type="shirt"),
+            _piece(3, "bottom", "bottom-1", type="pants"),
+            _piece(4, "bottom", "bottom-2", type="pants"),
+            _piece(5, "shoes", "shoe-1", type="loafers"),
+            _piece(6, "shoes", "shoe-2", type="loafers"),
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            first = await service.generate_outfits(items, "casual", "all", 1)
+        self.assertEqual(len(first), 1)
+        excluded = outfit_core_fingerprint(first[0].items)
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            second = await service.generate_outfits(
+                items, "casual", "all", 1, exclude_file_ids=set(excluded),
+            )
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(outfit_core_fingerprint(second[0].items), excluded)
+
+    def test_accessory_only_difference_is_the_same_core(self) -> None:
+        first = {"top": ["top-1"], "bottom": ["bottom-1"], "shoes": ["shoe-1"], "accessories": ["bag-1"]}
+        second = {"top": ["top-1"], "bottom": ["bottom-1"], "shoes": ["shoe-1"], "accessories": ["bag-2"]}
+        self.assertEqual(outfit_core_fingerprint(first), outfit_core_fingerprint(second))
+
+    async def test_local_batch_does_not_repeat_a_core_via_another_accessory(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "top", "top-1", type="shirt"),
+            _piece(2, "bottom", "bottom-1", type="pants"),
+            _piece(3, "shoes", "shoe-1", type="loafers"),
+            _piece(4, "accessory", "bag-1", type="bag"),
+            _piece(5, "accessory", "bag-2", type="bag"),
+        ]
+        outfits = await service._generate_outfits_local(items, "casual", "all", 3)
+        self.assertEqual(len(outfits), 1)
+        self.assertEqual(len({outfit_core_fingerprint(outfit.items) for outfit in outfits}), 1)
+
+    async def test_office_uses_trousers_not_leggings(self) -> None:
+        service = OutfitService()
+        leggings = _piece(1, "bottom", "legs-1", type="leggings", primary_color="black")
+        trousers = _piece(2, "bottom", "pants-1", type="pants", primary_color="black")
+        top = _piece(3, "top", "top-1", type="shirt")
+        shoes = _piece(4, "shoes", "shoe-1", type="loafers")
+        items = [leggings, trousers, top, shoes]
+        base = OutfitService.pick_base_item(items, occasion="work_office")
+        self.assertEqual(base["telegram_file_id"], "pants-1")
+        outfits = await service.generate_outfits_around_base(
+            items, base_item_id=2, occasion="work_office", season="all", count=1,
+        )
+        self.assertEqual(outfits[0].items["bottom"], ["pants-1"])
+        self.assertNotIn("legs-1", outfits[0].items["bottom"])
+
+    async def test_office_with_only_leggings_uses_the_dress(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "bottom", "legs-1", type="leggings"),
+            _piece(2, "onepiece", "dress-1", type="dress"),
+            _piece(3, "shoes", "shoe-1", type="loafers"),
+        ]
+        base = OutfitService.pick_base_item(items, occasion="work_office")
+        self.assertEqual(base["telegram_file_id"], "dress-1")
+        outfits = await service.generate_outfits_around_base(
+            items, base_item_id=2, occasion="work_office", season="all", count=1,
+        )
+        self.assertEqual(len(outfits), 1)
+        self.assertEqual(outfits[0].items["dress"], ["dress-1"])
+        self.assertEqual(outfits[0].items["bottom"], [])
+
+    async def test_shoes_are_never_the_base(self) -> None:
+        service = OutfitService()
+        boots = _piece(4, "shoes", "boots-1", type="ankle_boots", display_name="ботильоны")
+        items = [
+            _piece(1, "bottom", "pants-1", type="pants"),
+            _piece(2, "top", "top-1", type="shirt"),
+            boots,
+        ]
+        outfits = await service.generate_outfits_around_base(
+            items, base_item_id=4, occasion="casual", season="all", count=3,
+        )
+        self.assertEqual(outfits, [])
+        base = OutfitService.pick_base_item(items)
+        self.assertNotEqual(base["id"], 4)
+
+    async def test_ankle_boots_stored_as_bottom_are_shoes(self) -> None:
+        service = OutfitService()
+        boots = _piece(3, "bottom", "boots-1", type="ankle_boots", display_name="ботильоны")
+        items = [
+            _piece(1, "top", "top-1", type="shirt"),
+            _piece(2, "bottom", "pants-1", type="pants"),
+            boots,
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            outfits = await service.generate_outfits(items, "casual", "all", 1)
+        self.assertEqual(len(outfits), 1)
+        self.assertEqual(outfits[0].items["bottom"], ["pants-1"])
+        self.assertEqual(outfits[0].items["shoes"], ["boots-1"])
+        self.assertIsNone(OutfitService.pick_base_item([boots]))
+        around = await service.generate_outfits_around_base(
+            items, base_item_id=3, occasion="casual", season="all",
+        )
+        self.assertEqual(around, [])
+
+    def test_same_id_in_two_slots_is_invalid(self) -> None:
+        items = [
+            _piece(1, "top", "same-file", type="shirt"),
+            _piece(1, "shoes", "same-file", type="loafers"),
+            _piece(2, "bottom", "pants-1", type="pants"),
+        ]
+        payload = {"top": ["same-file"], "shoes": ["same-file"], "bottom": ["pants-1"]}
+        self.assertFalse(_payload_is_valid(payload, items, "casual"))
+
+    async def test_ai_drops_invalid_and_duplicate_cores(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "top", "top-1", type="shirt"),
+            _piece(2, "bottom", "bottom-1", type="pants"),
+            _piece(3, "shoes", "shoe-1", type="loafers"),
+            _piece(4, "top", "top-2", type="shirt"),
+            _piece(5, "accessory", "bag-1", type="bag"),
+            _piece(6, "accessory", "bag-2", type="bag"),
+        ]
+        body = {
+            "outfits": [
+                {"description_ru": "a", "items": {"top": [1], "bottom": [2], "shoes": [1]}},
+                {"description_ru": "b", "items": {"top": [1], "bottom": [2], "shoes": [3], "accessories": [5]}},
+                {"description_ru": "c", "items": {"top": [1], "bottom": [2], "shoes": [3], "accessories": [6]}},
+                {"description_ru": "d", "items": {"top": [4], "bottom": [2], "shoes": [3]}},
+            ]
+        }
+        client = _AiClient(json.dumps(body))
+        with patch("services.outfit_generation_service.ai_async_client", return_value=client), patch(
+            "services.outfit_generation_service.settings.ai_api_key", "test-key",
+        ):
+            outfits = await service._generate_outfits_with_ai(
+                items, "casual", "all", 3, exclude_file_ids={"top-1", "bottom-1", "shoe-1"},
+            )
+        cores = [outfit_core_fingerprint(outfit.items) for outfit in outfits]
+        self.assertEqual(cores, [frozenset({"top-2", "bottom-1", "shoe-1"})])
+
+    async def test_generate_outfits_sends_exclusions_to_ai_and_falls_back(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "top", "top-1", type="shirt"),
+            _piece(2, "bottom", "bottom-1", type="pants"),
+        ]
+        with patch(
+            "services.outfit_generation_service.settings.ai_api_key", "test-key",
+        ), patch.object(
+            service, "_generate_outfits_with_ai", return_value=[],
+        ) as ai_call:
+            outfits = await service.generate_outfits(
+                items, "casual", "all", 1, exclude_file_ids={"top-1"},
+            )
+        ai_call.assert_awaited()
+        self.assertEqual(ai_call.await_args.kwargs["exclude_file_ids"], {"top-1"})
+        self.assertEqual(len(outfits), 1)
+        self.assertEqual(outfits[0].items["shoes"], [])
+
+
+class OfficeAutoBaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_picks_trousers_not_leggings_for_office(self) -> None:
+        from bot.routers.outfits import base_auto_selected
+
+        callback = AsyncMock()
+        callback.data = "base:auto:work_office"
+        callback.from_user.id = 42
+        callback.message = AsyncMock()
+        state = AsyncMock()
+        state.get_data = AsyncMock(return_value={})
+        items = [
+            _piece(1, "bottom", "legs-1", type="leggings"),
+            _piece(2, "bottom", "pants-1", type="pants"),
+            _piece(3, "top", "top-1", type="shirt"),
+        ]
+        with patch(
+            "bot.routers.outfits.get_items",
+            new=AsyncMock(return_value=items),
+        ), patch(
+            "services.weather_service.detect_season_for_user",
+            new=AsyncMock(return_value=("all", "")),
+        ), patch(
+            "bot.routers.outfits._generate_and_show_multi_outfits",
+            new=AsyncMock(),
+        ) as show:
+            await base_auto_selected(callback, state)
+
+        show.assert_awaited()
+        base = show.await_args.kwargs["base_item"]
+        self.assertEqual(base["telegram_file_id"], "pants-1")
+        self.assertNotEqual(base.get("type"), "leggings")
 
 
 if __name__ == "__main__":

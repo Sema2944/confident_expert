@@ -83,6 +83,21 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["type"], "t-shirt")
         self.assertEqual(item["primary_color"], "gray")
 
+    async def test_custom_display_name_keeps_no_color(self) -> None:
+        user_id = 910005
+        await clear_user_items(user_id)
+        await add_item(
+            user_id=user_id,
+            category="top",
+            telegram_file_id="gift-1",
+            item_type="t-shirt",
+            primary_color="red",
+            display_name="Подарок от мамы",
+        )
+
+        item = (await get_items(user_id))[0]
+        self.assertEqual(item["display_name"], "Подарок от мамы")
+
 
     async def test_create_capsule_and_list(self) -> None:
         user_id = 920001

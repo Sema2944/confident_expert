@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 import random
 
-from config.categories import normalize_category
+from config.categories import category_from_item_type, normalize_category
 from config.settings import settings
 from services.ai_http import ai_async_client
 
@@ -117,6 +117,133 @@ def outfit_requirement_messages(items: list[dict]) -> tuple[list[str], str | Non
     return blockers, shoes_note
 
 
+_OFFICE_OCCASIONS = {"work_office", "interview"}
+_OFFICE_FORBIDDEN_BOTTOMS = {
+    "leggings", "леггинсы",
+    "joggers", "джоггеры",
+    "sweatpants", "спортивные штаны",
+    "shorts", "шорты", "пляжные шорты",
+}
+_OFFICE_FORBIDDEN_WORDS = {
+    "leggings", "леггинсы", "joggers", "джоггеры", "sweatpants", "шорты", "shorts",
+}
+_CORE_SLOTS = ("top", "bottom", "dress", "shoes")
+
+
+def _fold_label(value: str) -> str:
+    return " ".join((value or "").strip().lower().replace("_", " ").replace("-", " ").split())
+
+
+def is_shoe_item(item: dict | None) -> bool:
+    if not item:
+        return False
+    if category_from_item_type(str(item.get("type") or "")) == "shoes":
+        return True
+    if category_from_item_type(str(item.get("display_name") or "")) == "shoes":
+        return True
+    return normalize_category(str(item.get("category") or "")) == "shoes"
+
+
+def is_office_forbidden_bottom(item: dict | None) -> bool:
+    if not item:
+        return False
+    texts = (_fold_label(str(item.get("type") or "")), _fold_label(str(item.get("display_name") or "")))
+    for text in texts:
+        if not text or text == "unknown":
+            continue
+        if text in _OFFICE_FORBIDDEN_BOTTOMS or "спортивные штаны" in text or "пляжные шорты" in text:
+            return True
+        if set(text.split()) & _OFFICE_FORBIDDEN_WORDS:
+            return True
+    return False
+
+
+def effective_category(item: dict) -> str | None:
+    if is_shoe_item(item):
+        return "shoes"
+    return normalize_category(str(item.get("category") or ""))
+
+
+def outfit_core_fingerprint(items_payload: dict) -> frozenset[str]:
+    ids: list[str] = []
+    for slot in _CORE_SLOTS:
+        for fid in items_payload.get(slot) or []:
+            if fid:
+                ids.append(str(fid))
+    return frozenset(ids)
+
+
+def _core_is_excluded(core: frozenset[str], exclude_file_ids: set[str] | None) -> bool:
+    return bool(exclude_file_ids) and bool(core) and core <= set(exclude_file_ids)
+
+
+def _slots_are_valid(
+    chosen: list[dict],
+    *,
+    bottom: dict | None,
+    dress: dict | None,
+    shoe: dict | None,
+    occasion: str,
+) -> bool:
+    items = [item for item in chosen if item]
+    ids = [item.get("id") for item in items if item.get("id") is not None]
+    if len(ids) != len(set(ids)):
+        return False
+    file_ids = []
+    for item in items:
+        for key in ("processed_file_id", "telegram_file_id"):
+            fid = item.get(key)
+            if isinstance(fid, str) and fid:
+                file_ids.append(fid)
+                break
+    if len(file_ids) != len(set(file_ids)):
+        return False
+    shoes = [item for item in items if is_shoe_item(item)]
+    if len(shoes) > 1:
+        return False
+    for item in items:
+        if shoe is not None and item is shoe:
+            continue
+        if is_shoe_item(item):
+            return False
+    if not bottom and not dress:
+        return False
+    if occasion in _OFFICE_OCCASIONS and bottom and is_office_forbidden_bottom(bottom):
+        return False
+    return True
+
+
+def _payload_is_valid(items_payload: dict, items: list[dict], occasion: str) -> bool:
+    by_file: dict[str, dict] = {}
+    for item in items:
+        for key in ("processed_file_id", "telegram_file_id"):
+            fid = item.get(key)
+            if isinstance(fid, str) and fid:
+                by_file[fid] = item
+    resolved: list[tuple[str, dict]] = []
+    for slot, fids in (items_payload or {}).items():
+        for fid in fids or []:
+            item = by_file.get(fid)
+            if item is not None:
+                resolved.append((slot, item))
+    ids = [item.get("id") for _slot, item in resolved if item.get("id") is not None]
+    if len(ids) != len(set(ids)):
+        return False
+    file_ids = [fid for _slot, item in resolved for fid in [item.get("processed_file_id") or item.get("telegram_file_id")] if fid]
+    if len(file_ids) != len(set(file_ids)):
+        return False
+    shoe_slots = [(slot, item) for slot, item in resolved if is_shoe_item(item)]
+    if len(shoe_slots) > 1 or any(slot != "shoes" for slot, _item in shoe_slots):
+        return False
+    bottoms = [item for slot, item in resolved if slot == "bottom"]
+    dresses = [item for slot, item in resolved if slot in {"dress", "onepiece"}]
+    if not bottoms and not dresses:
+        return False
+    if occasion in _OFFICE_OCCASIONS and any(is_office_forbidden_bottom(item) for item in bottoms):
+        return False
+    return True
+
+
 def _composition_label(*, use_dress: bool, shoe: dict | None, outerwear: dict | None, accessory: dict | None) -> str:
     parts = ["Платье" if use_dress else "Верх + низ"]
     if shoe:
@@ -138,6 +265,11 @@ def _filter_items_for_context(
     allowed_seasons = _SEASON_ALLOWED.get(season, _SEASON_ALLOWED["all"])
     exclude_formality = _OCCASION_EXCLUDE.get(occasion, set())
 
+    def _allowed_back(item: dict) -> bool:
+        if occasion in _OFFICE_OCCASIONS and is_office_forbidden_bottom(item):
+            return False
+        return True
+
     filtered = []
     for item in items:
         item_season = (item.get("season") or "unknown").strip().lower()
@@ -147,6 +279,9 @@ def _filter_items_for_context(
             continue
 
         if item_formality in exclude_formality:
+            continue
+
+        if not _allowed_back(item):
             continue
 
         filtered.append(item)
@@ -159,14 +294,14 @@ def _filter_items_for_context(
         if cat not in filtered_cats:
             # Добавляем вещи этой категории без фильтра
             for item in items:
-                if normalize_category(item.get("category")) == cat and item not in filtered:
+                if normalize_category(item.get("category")) == cat and item not in filtered and _allowed_back(item):
                     filtered.append(item)
 
     # Если нет ни bottom ни onepiece — ослабить
     if "bottom" not in filtered_cats and "onepiece" not in filtered_cats:
         for item in items:
             cat = normalize_category(item.get("category"))
-            if cat in ("bottom", "onepiece") and item not in filtered:
+            if cat in ("bottom", "onepiece") and item not in filtered and _allowed_back(item):
                 filtered.append(item)
 
     # Зима: верхняя одежда обязательна — добавляем даже если сезон не совпадает
@@ -287,6 +422,8 @@ class OutfitService:
         occasion: str,
         season: str,
         count: int,
+        recently_used: set[str] | None = None,
+        exclude_file_ids: set[str] | None = None,
     ) -> list[OutfitResult]:
         """Генерация образов через AI API."""
         # Строим JSON-массив вещей для промпта
@@ -312,6 +449,21 @@ class OutfitService:
             n=count,
             items_list=json.dumps(items_for_prompt, ensure_ascii=False),
         )
+        excluded_ids = []
+        recent_ids = []
+        for item in items:
+            fid = self._preferred_file_id(item)
+            if exclude_file_ids and fid and fid in exclude_file_ids and item.get("id") is not None:
+                excluded_ids.append(item.get("id"))
+            if recently_used and fid and fid in recently_used and item.get("id") is not None:
+                recent_ids.append(item.get("id"))
+        if excluded_ids:
+            prompt += (
+                "\nDo not rebuild an outfit whose core (top, bottom or dress, shoes) "
+                f"uses these recently excluded item_ids: {excluded_ids}."
+            )
+        if recent_ids:
+            prompt += f"\nAvoid these recently used item_ids when another combination exists: {recent_ids}."
 
         headers = {
             "Authorization": f"Bearer {settings.ai_api_key}",
@@ -339,6 +491,8 @@ class OutfitService:
         outfits_data = parsed.get("outfits", [])
 
         results: list[OutfitResult] = []
+        seen_cores: set[frozenset[str]] = set()
+        open_results: list[OutfitResult] = []
         for outfit_data in outfits_data:
             raw_items = outfit_data.get("items", {})
             # Преобразуем item_id в file_id
@@ -353,13 +507,22 @@ class OutfitService:
                 items_payload[cat_key] = file_ids
 
             description = outfit_data.get("description_ru", "")
-            results.append(OutfitResult(
+            result = OutfitResult(
                 description=description,
                 items=items_payload,
                 image_prompt="",
-            ))
+            )
+            if not _payload_is_valid(items_payload, items, occasion):
+                continue
+            core = outfit_core_fingerprint(items_payload)
+            if core in seen_cores:
+                continue
+            seen_cores.add(core)
+            results.append(result)
+            if not _core_is_excluded(core, exclude_file_ids):
+                open_results.append(result)
 
-        return results
+        return open_results or results
 
     def _build_one_outfit(
         self,
@@ -376,6 +539,10 @@ class OutfitService:
         outerwears = grouped.get("outerwear", [])
         shoes = grouped.get("shoes", [])
         accessories = grouped.get("accessory", [])
+        if occasion in _OFFICE_OCCASIONS:
+            bottoms = [item for item in bottoms if not is_office_forbidden_bottom(item)]
+            if not bottoms and not dresses:
+                return None, []
 
         use_dress = bool(dresses and (not tops or not bottoms or item_offset % 2 == 1))
 
@@ -419,6 +586,11 @@ class OutfitService:
             top=top, bottom=bottom, dress=dress,
             outerwear=outerwear, shoes=shoe, accessory=accessory,
         )
+        if not _slots_are_valid(
+            [top, bottom, dress, shoe, outerwear, accessory],
+            bottom=bottom, dress=dress, shoe=shoe, occasion=occasion,
+        ):
+            return None, []
 
         result = OutfitResult(
             description=description,
@@ -442,7 +614,7 @@ class OutfitService:
 
         grouped: dict[str, list[dict]] = {}
         for item in filtered:
-            category = normalize_category(item.get("category"))
+            category = effective_category(item)
             if not category:
                 continue
             grouped.setdefault(category, []).append(item)
@@ -453,39 +625,39 @@ class OutfitService:
             _apply_recent_penalty(grouped, recently_used)
 
         results: list[OutfitResult] = []
+        seen_cores: set[frozenset[str]] = set()
         start_offset = random.randint(0, 1_000_000)
 
         for index in range(count):
-            candidates: list[tuple[float, OutfitResult]] = []
+            candidates: list[tuple[int, float, OutfitResult, frozenset[str]]] = []
 
-            for attempt in range(10):
-                item_offset = start_offset + index * 10 + attempt
+            for attempt in range(12):
+                item_offset = start_offset + index * 12 + attempt
                 result, outfit_items = self._build_one_outfit(
                     grouped, item_offset, occasion, season, index,
                 )
                 if result is None:
+                    continue
+                core = outfit_core_fingerprint(result.items)
+                if core in seen_cores:
                     continue
 
                 score = _color_compatibility_score(outfit_items)
                 # Winter bonus: prioritize outfits with outerwear
                 if season == "winter" and result.items.get("outerwear"):
                     score += 0.5
-                # Penalty for excluded items (previous outfit on reroll)
-                if exclude_file_ids:
-                    outfit_fids: set[str] = set()
-                    for fids in result.items.values():
-                        outfit_fids.update(fids)
-                    overlap = outfit_fids & exclude_file_ids
-                    if overlap:
-                        score -= len(overlap) * 1.0
-                candidates.append((score, result))
+                fresh = 0 if _core_is_excluded(core, exclude_file_ids) else 1
+                candidates.append((fresh, score, result, core))
 
             if candidates:
-                candidates.sort(key=lambda x: x[0], reverse=True)
-                # Among top-5 by score, pick randomly for variety
-                top = candidates[:5]
+                open_candidates = [row for row in candidates if row[0] == 1]
+                pool = open_candidates or candidates
+                pool.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                top = pool[:5]
                 random.shuffle(top)
-                results.append(top[0][1])
+                _fresh, _score, picked, core = top[0]
+                seen_cores.add(core)
+                results.append(picked)
 
         return results
 
@@ -500,12 +672,33 @@ class OutfitService:
         exclude_item_ids: set[int] | None = None,
     ) -> tuple[OutfitResult | None, list[dict]]:
         """Build one outfit around a fixed base item."""
+        if base_category == "shoes" or is_shoe_item(base_item):
+            return None, []
+        if occasion in _OFFICE_OCCASIONS and is_office_forbidden_bottom(base_item):
+            return None, []
         exclude = exclude_item_ids or set()
 
+        def _already_used(item: dict, base_items: list[dict]) -> bool:
+            current_ids = {picked.get("id") for picked in base_items if picked.get("id") is not None}
+            current_files = set()
+            for picked in base_items:
+                for key in ("processed_file_id", "telegram_file_id"):
+                    if picked.get(key):
+                        current_files.add(picked.get(key))
+            if item.get("id") is not None and item.get("id") in current_ids:
+                return True
+            for key in ("processed_file_id", "telegram_file_id"):
+                if item.get(key) and item.get(key) in current_files:
+                    return True
+            return False
+
         def _pick_best(items_list: list[dict], base_items: list[dict]) -> dict | None:
-            available = [i for i in items_list if i.get("id") not in exclude]
+            available = [
+                i for i in items_list
+                if i.get("id") not in exclude and not _already_used(i, base_items)
+            ]
             if not available:
-                available = items_list  # fallback
+                available = [i for i in items_list if not _already_used(i, base_items)]
             if not available:
                 return None
             # Score by color compatibility with base
@@ -523,6 +716,8 @@ class OutfitService:
         outerwears = grouped.get("outerwear", [])
         shoes = grouped.get("shoes", [])
         accessories = grouped.get("accessory", [])
+        if occasion in _OFFICE_OCCASIONS:
+            bottoms = [item for item in bottoms if not is_office_forbidden_bottom(item)]
 
         # Determine outfit structure based on base category
         top = bottom = dress = shoe = outerwear = accessory = None
@@ -544,20 +739,6 @@ class OutfitService:
             outerwear = base_item
             # Need top+bottom or dress
             if dresses:
-                dress = _pick_best(dresses, base_items_so_far)
-                if dress:
-                    base_items_so_far.append(dress)
-            if not dress:
-                top = _pick_best(tops, base_items_so_far)
-                if top:
-                    base_items_so_far.append(top)
-                bottom = _pick_best(bottoms, base_items_so_far)
-                if bottom:
-                    base_items_so_far.append(bottom)
-        elif base_category == "shoes":
-            shoe = base_item
-            # Need top+bottom or dress
-            if dresses and random.random() > 0.5:
                 dress = _pick_best(dresses, base_items_so_far)
                 if dress:
                     base_items_so_far.append(dress)
@@ -621,6 +802,11 @@ class OutfitService:
             top=top, bottom=bottom, dress=dress,
             outerwear=outerwear, shoes=shoe, accessory=accessory,
         )
+        if not _slots_are_valid(
+            [top, bottom, dress, shoe, outerwear, accessory],
+            bottom=bottom, dress=dress, shoe=shoe, occasion=occasion,
+        ):
+            return None, []
         return OutfitResult(description=description, items=items_payload, image_prompt=image_prompt), outfit_items
 
     async def generate_outfits_around_base(
@@ -639,8 +825,10 @@ class OutfitService:
         base_item = next((i for i in items if i.get("id") == base_item_id), None)
         if not base_item:
             return []
-        base_category = normalize_category(base_item.get("category"))
-        if not base_category:
+        if is_shoe_item(base_item):
+            return []
+        base_category = effective_category(base_item)
+        if not base_category or base_category == "shoes":
             return []
 
         # Ensure base item is in filtered list
@@ -649,42 +837,56 @@ class OutfitService:
 
         grouped: dict[str, list[dict]] = {}
         for item in filtered:
-            category = normalize_category(item.get("category"))
+            category = effective_category(item)
             if not category:
                 continue
             grouped.setdefault(category, []).append(item)
 
         results: list[OutfitResult] = []
         used_item_ids: set[int] = set()
+        seen_cores: set[frozenset[str]] = set()
 
         for index in range(count):
-            # Exclude non-base items from previous outfits
-            exclude = used_item_ids - {base_item_id}
-
-            result, outfit_items = self._build_one_outfit_with_base(
-                grouped, base_item, base_category, occasion, season, index,
-                exclude_item_ids=exclude,
-            )
-            if result is None:
+            exclude = set(used_item_ids - {base_item_id})
+            placed = False
+            for _attempt in range(8):
+                result, outfit_items = self._build_one_outfit_with_base(
+                    grouped, base_item, base_category, occasion, season, index,
+                    exclude_item_ids=exclude,
+                )
+                if result is None:
+                    break
+                core = outfit_core_fingerprint(result.items)
+                if core in seen_cores:
+                    for item in outfit_items:
+                        iid = item.get("id")
+                        if iid and iid != base_item_id:
+                            exclude.add(iid)
+                    continue
+                seen_cores.add(core)
+                for item in outfit_items:
+                    iid = item.get("id")
+                    if iid:
+                        used_item_ids.add(iid)
+                results.append(result)
+                placed = True
+                break
+            if not placed:
                 continue
-
-            # Track used items
-            for item in outfit_items:
-                iid = item.get("id")
-                if iid:
-                    used_item_ids.add(iid)
-
-            results.append(result)
 
         return results
 
     @staticmethod
-    def pick_base_item(items: list[dict], season: str = "all") -> dict | None:
-        """Auto-pick the best base item by priority."""
+    def pick_base_item(items: list[dict], season: str = "all", occasion: str | None = None) -> dict | None:
+        """Auto-pick the best base item by priority. Обувь базой не бывает."""
         by_cat: dict[str, list[dict]] = {}
         for item in items:
-            cat = normalize_category(item.get("category"))
-            if cat:
+            if is_shoe_item(item):
+                continue
+            if occasion in _OFFICE_OCCASIONS and is_office_forbidden_bottom(item):
+                continue
+            cat = effective_category(item)
+            if cat and cat != "shoes":
                 by_cat.setdefault(cat, []).append(item)
 
         # Priority: onepiece > bottom > top > outerwear (winter)
@@ -728,7 +930,16 @@ class OutfitService:
         if settings.ai_api_key:
             try:
                 filtered = _filter_items_for_context(items, occasion, season)
-                return await self._generate_outfits_with_ai(filtered, occasion, season, count)
+                ai_results = await self._generate_outfits_with_ai(
+                    filtered,
+                    occasion,
+                    season,
+                    count,
+                    recently_used=recently_used,
+                    exclude_file_ids=exclude_file_ids,
+                )
+                if ai_results:
+                    return ai_results
             except Exception:
                 logging.exception("AI outfit generation failed, using local fallback")
 
