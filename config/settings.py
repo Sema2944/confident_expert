@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     ai_model: str = "gpt-4.1-mini"
     image_api_key: str | None = None
     image_api_base: str = "https://api.openai.com/v1"
-    image_model: str = "gpt-image-1"
+    image_model: str = "dall-e-3"
     image_size: str = "1024x1536"
     stt_api_key: str | None = None
     fashion_trend_feeds: str | None = None

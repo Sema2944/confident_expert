@@ -2,7 +2,7 @@
 
 Двухуровневая генерация:
 - Trial → Flux 1.1 Pro (Replicate) — дешёвый, быстрый, приемлемое качество
-- Premium → gpt-image-1 (OpenAI) — лучшее качество текстур и цветов
+- Premium → OpenAI Images, по умолчанию dall-e-3
 """
 
 import asyncio
@@ -101,18 +101,49 @@ async def describe_items_for_mannequin(bot, items_payload: dict[str, list[str]])
 # ─── Шаг 2: Генерация картинки ────────────────────────────
 
 
-_MAX_PROMPT_LENGTH = 4000  # gpt-image-1 prompt limit
+_MAX_PROMPT_LENGTH = 4000  # лимит промпта dall-e-3
+
+
+def openai_image_payload(model: str, prompt: str) -> dict:
+    """Параметры images/generations. У gpt-image нет response_format."""
+    name = (model or "").strip()
+    kind = name.lower()
+    text = prompt
+    if len(text) > _MAX_PROMPT_LENGTH:
+        logger.warning("Truncating image prompt from %d to %d chars", len(text), _MAX_PROMPT_LENGTH)
+        text = text[:_MAX_PROMPT_LENGTH]
+    if kind.startswith("dall-e-3"):
+        size = "1792x1024"
+    elif kind.startswith("dall-e-2"):
+        size = "1024x1024"
+    elif kind.startswith("gpt-image"):
+        size = "1536x1024"
+    else:
+        size = "1024x1024"
+    payload = {"model": name, "prompt": text, "n": 1, "size": size}
+    if kind.startswith("dall-e-3"):
+        payload["quality"] = "standard"
+        payload["response_format"] = "b64_json"
+    return payload
+
+
+def _is_rejected_model_error(response: httpx.Response) -> bool:
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return False
+    return error.get("code") == "invalid_value" and error.get("param") == "model"
 
 
 async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | None:
-    """Генерация через gpt-image-1 (OpenAI). Премиум: ~6₽/картинка."""
+    """Генерация через OpenAI Images. По умолчанию dall-e-3."""
     if not settings.image_api_key:
         return None
 
-    # Truncate prompt if too long for the API
-    if len(prompt) > _MAX_PROMPT_LENGTH:
-        logger.warning("Truncating image prompt from %d to %d chars", len(prompt), _MAX_PROMPT_LENGTH)
-        prompt = prompt[:_MAX_PROMPT_LENGTH]
+    payload = openai_image_payload(settings.image_model, prompt)
 
     for attempt in range(max_retries):
         try:
@@ -120,14 +151,13 @@ async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | No
                 resp = await client.post(
                     f"{settings.image_api_base.rstrip('/')}/images/generations",
                     headers={"Authorization": f"Bearer {settings.image_api_key}", "Content-Type": "application/json"},
-                    json={"model": settings.image_model, "prompt": prompt, "n": 1, "size": "1536x1024"},
+                    json=payload,
                 )
                 resp.raise_for_status()
                 item = resp.json()["data"][0]
                 b64 = item.get("b64_json")
                 if b64:
                     return base64.b64decode(b64)
-                # gpt-image-1 may return URL instead of b64
                 image_url = item.get("url")
                 if image_url:
                     img_resp = await client.get(image_url)
@@ -137,7 +167,13 @@ async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | No
                 return None
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 400:
-                logger.error("OpenAI image generation 400 error body: %s", e.response.text[:500])
+                if _is_rejected_model_error(e.response):
+                    logger.error(
+                        "OpenAI отклонил модель %s: 400 invalid_value, param=model. Коллаж остаётся запасным вариантом.",
+                        settings.image_model,
+                    )
+                else:
+                    logger.error("OpenAI image generation 400 error body: %s", e.response.text[:500])
                 return None
             if e.response.status_code == 429 and attempt < max_retries - 1:
                 wait = 2 ** attempt
@@ -201,7 +237,7 @@ async def _generate_with_replicate(prompt: str) -> bytes | None:
 async def generate_mannequin_image(description: str, is_premium: bool = False) -> bytes | None:
     """Шаг 2: генерация манекена.
 
-    is_premium=True  → gpt-image-1 (лучшее качество)
+    is_premium=True  → OpenAI Images (по умолчанию dall-e-3)
     is_premium=False → Flux 1.1 Pro (дешевле) с fallback на OpenAI
     """
     if not description:
