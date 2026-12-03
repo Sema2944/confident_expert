@@ -105,7 +105,7 @@ _MAX_PROMPT_LENGTH = 4000  # лимит промпта dall-e-3
 
 
 def openai_image_payload(model: str, prompt: str) -> dict:
-    """Параметры images/generations. У gpt-image нет response_format."""
+    """Параметры images/generations. response_format не передаём: API отвечает 400."""
     name = (model or "").strip()
     kind = name.lower()
     text = prompt
@@ -123,19 +123,7 @@ def openai_image_payload(model: str, prompt: str) -> dict:
     payload = {"model": name, "prompt": text, "n": 1, "size": size}
     if kind.startswith("dall-e-3"):
         payload["quality"] = "standard"
-        payload["response_format"] = "b64_json"
     return payload
-
-
-def _is_rejected_model_error(response: httpx.Response) -> bool:
-    try:
-        body = response.json()
-    except Exception:
-        return False
-    error = body.get("error") if isinstance(body, dict) else None
-    if not isinstance(error, dict):
-        return False
-    return error.get("code") == "invalid_value" and error.get("param") == "model"
 
 
 async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | None:
@@ -167,13 +155,11 @@ async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | No
                 return None
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 400:
-                if _is_rejected_model_error(e.response):
-                    logger.error(
-                        "OpenAI отклонил модель %s: 400 invalid_value, param=model. Коллаж остаётся запасным вариантом.",
-                        settings.image_model,
-                    )
-                else:
-                    logger.error("OpenAI image generation 400 error body: %s", e.response.text[:500])
+                logger.error(
+                    "OpenAI images/generations 400, модель %s: %s",
+                    settings.image_model,
+                    (e.response.text or "")[:500],
+                )
                 return None
             if e.response.status_code == 429 and attempt < max_retries - 1:
                 wait = 2 ** attempt

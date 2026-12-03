@@ -99,7 +99,7 @@ class MannequinImagePayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["model"], "dall-e-3")
         self.assertEqual(payload["size"], "1792x1024")
         self.assertEqual(payload["quality"], "standard")
-        self.assertEqual(payload["response_format"], "b64_json")
+        self.assertNotIn("response_format", payload)
         self.assertEqual(payload["n"], 1)
 
     async def test_dalle2_square_without_response_format(self) -> None:
@@ -118,14 +118,16 @@ class MannequinImagePayloadTests(unittest.IsolatedAsyncioTestCase):
         payload = await self._posted("dall-e-3", prompt="x" * 4500)
         self.assertEqual(len(payload["prompt"]), 4000)
 
-    async def test_url_response_is_downloaded(self) -> None:
+    async def test_url_without_b64_is_downloaded(self) -> None:
         client = _FakeClient(response=_JsonResponse({"data": [{"url": "https://example.test/img.png"}]}))
         with patch(
             "services.outfit_visualization_service.ai_async_client",
             return_value=client,
         ):
             image = await _generate_with_openai("coat")
+        self.assertIsInstance(image, bytes)
         self.assertEqual(image, b"from-url")
+        self.assertNotIn("b64_json", client.calls[0]["json"])
         self.assertEqual(client.calls[1]["url"], "https://example.test/img.png")
 
     async def test_invalid_model_logs_name_and_returns_none(self) -> None:
@@ -146,6 +148,7 @@ class MannequinImagePayloadTests(unittest.IsolatedAsyncioTestCase):
         ), self.assertLogs("services.outfit_visualization_service", level=logging.ERROR) as logs:
             image = await _generate_with_openai("coat")
         self.assertIsNone(image)
-        self.assertIn("gpt-image-1", logs.output[0])
-        self.assertIn("invalid_value", logs.output[0])
-        self.assertIn("Коллаж", logs.output[0])
+        logged = logs.output[0]
+        self.assertIn("gpt-image-1", logged)
+        self.assertIn("does not exist", logged)
+        self.assertIn("invalid_value", logged)
