@@ -33,6 +33,7 @@ from bot.storage import (
     get_category_counts,
     get_items,
     get_user_capsules,
+    _is_automatic_item_name,
     get_wardrobe_stats,
     remove_item_from_capsule,
     update_display_name,
@@ -216,7 +217,10 @@ def _item_title(item: dict[str, str | int | None]) -> str:
     primary_color = str(item.get("primary_color") or "").strip()
     color = "" if primary_color.lower() == "unknown" else primary_color
     if isinstance(display_name, str) and display_name.strip():
-        return format_colored_item_name(color, display_name.strip()) or display_name.strip()
+        name = display_name.strip()
+        if not _is_automatic_item_name(name, item_type):
+            return name
+        return format_colored_item_name(color, name) or name
     if item_type and item_type.lower() != "unknown":
         titled = format_colored_item_name(color, item_type)
         if titled:

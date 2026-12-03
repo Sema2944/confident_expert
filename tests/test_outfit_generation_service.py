@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from services.outfit_generation_service import (
     OutfitService,
@@ -515,6 +515,39 @@ class OutfitQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ai_call.await_args.kwargs["exclude_file_ids"], {"top-1"})
         self.assertEqual(len(outfits), 1)
         self.assertEqual(outfits[0].items["shoes"], [])
+
+
+class OfficeAutoBaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_picks_trousers_not_leggings_for_office(self) -> None:
+        from bot.routers.outfits import base_auto_selected
+
+        callback = AsyncMock()
+        callback.data = "base:auto:work_office"
+        callback.from_user.id = 42
+        callback.message = AsyncMock()
+        state = AsyncMock()
+        state.get_data = AsyncMock(return_value={})
+        items = [
+            _piece(1, "bottom", "legs-1", type="leggings"),
+            _piece(2, "bottom", "pants-1", type="pants"),
+            _piece(3, "top", "top-1", type="shirt"),
+        ]
+        with patch(
+            "bot.routers.outfits.get_items",
+            new=AsyncMock(return_value=items),
+        ), patch(
+            "services.weather_service.detect_season_for_user",
+            new=AsyncMock(return_value=("all", "")),
+        ), patch(
+            "bot.routers.outfits._generate_and_show_multi_outfits",
+            new=AsyncMock(),
+        ) as show:
+            await base_auto_selected(callback, state)
+
+        show.assert_awaited()
+        base = show.await_args.kwargs["base_item"]
+        self.assertEqual(base["telegram_file_id"], "pants-1")
+        self.assertNotEqual(base.get("type"), "leggings")
 
 
 if __name__ == "__main__":

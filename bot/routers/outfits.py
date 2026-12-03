@@ -994,7 +994,7 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
     else:
         filtered_items = items
 
-    base_item = outfit_service.pick_base_item(filtered_items, season)
+    base_item = outfit_service.pick_base_item(filtered_items, season, occasion=occasion)
     if not base_item:
         await callback.message.answer("Не удалось выбрать базовую вещь.", reply_markup=menu_keyboard())
         return

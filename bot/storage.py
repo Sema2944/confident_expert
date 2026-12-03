@@ -713,15 +713,47 @@ async def add_item(
             return int(db.lastrowid)
 
 
+def _automatic_name_labels(item_type: str | None) -> set[str]:
+    """Тип и подкатегории: из них бот сам собирает название."""
+    from config.categories import SUBCATEGORIES
+    from bot.utils.translate import translate_item_type
+
+    labels = {name.strip().lower() for names in SUBCATEGORIES.values() for name in names if name.strip()}
+    raw = (item_type or "").strip()
+    if raw and raw.lower() != "unknown":
+        labels.add(raw.lower())
+        translated = translate_item_type(raw).strip().lower()
+        if translated:
+            labels.add(translated)
+    return labels
+
+
+def _is_automatic_item_name(display_name: str, item_type: str | None) -> bool:
+    """True, если подпись — тип или подкатегория, возможно с цветом впереди."""
+    from bot.utils.translate import _split_leading_color
+
+    raw = (display_name or "").strip()
+    if not raw:
+        return False
+    labels = _automatic_name_labels(item_type)
+    if raw.lower() in labels:
+        return True
+    _color, rest = _split_leading_color(raw)
+    return bool(rest) and rest.strip().lower() in labels
+
+
 def _build_item_payload(row: dict) -> dict[str, str | int | None]:
     from bot.utils.translate import format_colored_item_name
 
     metadata = json.loads(row["metadata_json"])
 
-    display_name = row.get("display_name") or ""
-    source_name = display_name or metadata.get("type") or ""
-    if source_name:
-        display_name = format_colored_item_name(metadata.get("primary_color"), source_name) or display_name
+    stored_name = (row.get("display_name") or "").strip()
+    item_type = str(metadata.get("type") or "")
+    if stored_name and not _is_automatic_item_name(stored_name, item_type):
+        display_name = stored_name
+    else:
+        source_name = stored_name or ("" if item_type.lower() == "unknown" else item_type)
+        display_name = format_colored_item_name(metadata.get("primary_color"), source_name) if source_name else ""
     return {
         "id": row["id"],
         "category": row["category"],
