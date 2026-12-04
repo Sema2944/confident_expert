@@ -606,8 +606,9 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
 
         await callback.message.answer("Готовлю визуализацию на манекене… Это займёт 15–30 секунд.")
 
-        description = await describe_items_for_mannequin(callback.message.bot, items_payload)
-        if not description:
+        brief = await describe_items_for_mannequin(callback.message.bot, items_payload)
+        description = brief.description
+        if not description and not brief.references:
             # Fallback на старый метод
             image_prompt = data.get("last_image_prompt")
             if image_prompt:
@@ -622,7 +623,11 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             await callback.message.answer("Не удалось подготовить визуализацию. Попробуйте чуть позже.")
             return
 
-        mannequin_image = await generate_mannequin_image(description, is_premium=is_premium)
+        mannequin_image = await generate_mannequin_image(
+            description,
+            is_premium=is_premium,
+            references=brief.references,
+        )
         if not mannequin_image:
             # Fallback 1: коллаж из реальных фото
             s3_items: dict[str, tuple[int, int]] = {}

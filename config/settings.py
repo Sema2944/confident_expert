@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     image_api_base: str = "https://api.openai.com/v1"
     image_model: str = "dall-e-3"
     image_size: str = "1024x1536"
+    # Фото вещей как образцы манекена (images/edits). false — только текстовая генерация.
+    image_use_references: bool = True
     stt_api_key: str | None = None
     fashion_trend_feeds: str | None = None
     max_items_per_user: int = 60
