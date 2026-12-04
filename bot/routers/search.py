@@ -7,7 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from bot.routers.payment import club_paywall
 from bot.storage import get_items
-from services.subscription_service import get_or_create_user
+from services.subscription_service import club_feature_allowed
 from services.visual_search_service import build_search_results, describe_item_for_search
 
 router = Router()
@@ -23,10 +23,7 @@ async def find_similar_item(callback: CallbackQuery) -> None:
     if not callback.data or not callback.message:
         return
 
-    user = await get_or_create_user(callback.from_user.id)
-    is_premium = user.get("subscription_status") == "active"
-
-    if not is_premium:
+    if not await club_feature_allowed(callback.from_user.id):
         text, keyboard = await club_paywall(callback.from_user.id)
         await callback.message.answer(
             "🔍 Поиск похожих вещей входит в клуб.\n\n" + text,

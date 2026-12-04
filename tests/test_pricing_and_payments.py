@@ -108,18 +108,20 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
         self._tmpdir.cleanup()
 
     async def test_new_user_gets_one_free_outfit_then_paywall(self) -> None:
+        from config.settings import settings
         from services.subscription_service import increment_outfit_count
 
-        allowed, text = await can_generate_outfit(501)
-        self.assertTrue(allowed)
-        self.assertEqual(text, "")
+        with patch.object(settings, "free_test_mode", False):
+            allowed, text = await can_generate_outfit(501)
+            self.assertTrue(allowed)
+            self.assertEqual(text, "")
 
-        await increment_outfit_count(501)
-        allowed_again, paywall = await can_generate_outfit(501)
-        self.assertFalse(allowed_again)
-        self.assertIn("1 ₽", paywall)
-        self.assertIn("690", paywall)
-        self.assertIn("Автосписания нет", paywall)
+            await increment_outfit_count(501)
+            allowed_again, paywall = await can_generate_outfit(501)
+            self.assertFalse(allowed_again)
+            self.assertIn("1 ₽", paywall)
+            self.assertIn("690", paywall)
+            self.assertIn("Автосписания нет", paywall)
 
     async def test_payment_is_idempotent_and_assigns_intro_slot(self) -> None:
         await get_or_create_user(77)

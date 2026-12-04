@@ -11,6 +11,7 @@ from bot.storage import (
     get_club_state,
     get_payment_record,
 )
+from config.settings import settings
 from services.pricing import PriceQuote, active_subscription_text, monthly_quote, paywall_text
 
 
@@ -66,6 +67,7 @@ async def get_or_create_user(user_id: int, username: str | None = None) -> dict:
             "subscription_status": "inactive",
             "subscription_until": None,
             "outfit_requests_count": 0,
+            "mannequin_free_count": 0,
         }
 
 
@@ -103,14 +105,47 @@ async def describe_offer(user_id: int) -> dict:
 
 
 async def can_generate_outfit(user_id: int) -> tuple[bool, str]:
-    """Активный клуб разрешает образы. Без подписки доступен один бесплатный образ."""
+    """Активный клуб разрешает образы. В тестовом режиме — без лимита.
+
+    Иначе без подписки доступен один бесплатный образ.
+    """
     user = await get_or_create_user(user_id)
     if subscription_is_active(user):
+        return True, ""
+    if settings.free_test_mode:
         return True, ""
     if int(user.get("outfit_requests_count") or 0) < 1:
         return True, ""
     offer = await describe_offer(user_id)
     return False, offer["paywall_text"]
+
+
+async def can_generate_mannequin(user_id: int) -> tuple[bool, str]:
+    """Манекен: клуб без лимита. Вне теста — только клуб.
+
+    В тестовом режиме FREE_MANNEQUIN_LIMIT <= 0 снимает лимит.
+    Иначе после N успешных генераций без подписки — текст оффера.
+    """
+    user = await get_or_create_user(user_id)
+    if subscription_is_active(user):
+        return True, ""
+    if not settings.free_test_mode:
+        offer = await describe_offer(user_id)
+        return False, offer["paywall_text"]
+    limit = int(settings.free_mannequin_limit or 0)
+    if limit <= 0:
+        return True, ""
+    used = int(user.get("mannequin_free_count") or 0)
+    if used < limit:
+        return True, ""
+    offer = await describe_offer(user_id)
+    return False, offer["paywall_text"]
+
+
+async def club_feature_allowed(user_id: int) -> bool:
+    """Советы и поиск похожих: клуб или тестовый режим."""
+    user = await get_or_create_user(user_id)
+    return subscription_is_active(user) or bool(settings.free_test_mode)
 
 
 async def increment_outfit_count(user_id: int) -> None:
@@ -121,6 +156,20 @@ async def increment_outfit_count(user_id: int) -> None:
             (user_id,),
         )
         await db.commit()
+
+
+async def increment_mannequin_free_count(user_id: int) -> int:
+    """+1 после успешного манекена. Возвращает новое значение счётчика."""
+    async with _connect() as db:
+        row = await db.fetchone(
+            f"UPDATE user_profiles SET mannequin_free_count = COALESCE(mannequin_free_count, 0) + 1 "
+            f"WHERE user_id = {_ph(1)} RETURNING mannequin_free_count",
+            (user_id,),
+        )
+        await db.commit()
+        if not row:
+            return 0
+        return int(row["mannequin_free_count"])
 
 
 def _as_naive(value: datetime) -> datetime:

@@ -13,7 +13,15 @@ from bot.keyboards import (
 )
 from bot.routers.payment import club_paywall
 from bot.storage import get_items, get_user_capsules, log_outfit_feedback, record_paywall_hit, save_outfit_to_history
-from services.subscription_service import can_generate_outfit, get_or_create_user, increment_outfit_count
+from config.settings import settings
+from services.subscription_service import (
+    can_generate_mannequin,
+    can_generate_outfit,
+    get_or_create_user,
+    increment_mannequin_free_count,
+    increment_outfit_count,
+    subscription_is_active,
+)
 from config.categories import normalize_category
 from bot.states import BotStates
 from services.image_service import ImageService
@@ -594,9 +602,11 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             return
 
         user = await get_or_create_user(callback.from_user.id)
-        is_premium = user.get("subscription_status") == "active"
+        is_premium = subscription_is_active(user)
+        allowed, _reason = await can_generate_mannequin(callback.from_user.id)
 
-        if not is_premium:
+        if not allowed:
+            await record_paywall_hit(callback.from_user.id)
             text, keyboard = await club_paywall(callback.from_user.id)
             await callback.message.answer(
                 "✨ Визуализация на манекене входит в клуб.\n\n" + text,
@@ -669,10 +679,18 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             await callback.message.answer("Не удалось подготовить визуализацию. Попробуйте чуть позже.")
             return
 
-        quality_note = "" if is_premium else "\n\n💎 С подпиской — визуализация в премиум-качестве"
+        mannequin_count = await increment_mannequin_free_count(callback.from_user.id)
+        quality_note = ""
+        if not is_premium and not settings.free_test_mode:
+            quality_note = "\n\n💎 С подпиской — визуализация в премиум-качестве"
+        remaining_note = ""
+        limit = int(settings.free_mannequin_limit or 0)
+        if settings.free_test_mode and not is_premium and limit > 0:
+            left = max(limit - mannequin_count, 0)
+            remaining_note = f"\n\nОсталось {left} бесплатных манекенов"
         await safe_answer_photo(callback.message,
             photo=BufferedInputFile(mannequin_image, filename="mannequin_outfit.png"),
-            caption=f"✨ Твой образ на манекене — фронт и профиль{quality_note}",
+            caption=f"✨ Твой образ на манекене — фронт и профиль{quality_note}{remaining_note}",
         )
         await _log_outfit_event("outfit_visualize", callback.message, premium=is_premium)
     except Exception:

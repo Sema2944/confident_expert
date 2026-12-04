@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     image_size: str = "1024x1536"
     # Фото вещей как образцы манекена (images/edits). false — только текстовая генерация.
     image_use_references: bool = True
+    # Тестовый режим: образы, манекен, советы и поиск похожих без подписки.
+    # false — как раньше: один бесплатный образ, остальное только в клубе.
+    free_test_mode: bool = True
+    # Предохранитель манекена в тестовом режиме. 0 — без лимита.
+    # N > 0 — после N успешных манекенов без подписки показываем клуб.
+    free_mannequin_limit: int = 0
     stt_api_key: str | None = None
     fashion_trend_feeds: str | None = None
     max_items_per_user: int = 60
