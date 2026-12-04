@@ -1669,11 +1669,9 @@ async def check_back(message: Message, state: FSMContext) -> None:
 
 @router.message(Command("advice"))
 async def cmd_style_advice(message: Message) -> None:
-    from services.subscription_service import get_or_create_user
-    user = await get_or_create_user(message.from_user.id)
-    is_premium = user.get("subscription_status") == "active"
+    from services.subscription_service import club_feature_allowed
 
-    if not is_premium:
+    if not await club_feature_allowed(message.from_user.id):
         from bot.routers.payment import club_paywall
         text, keyboard = await club_paywall(message.from_user.id)
         await message.answer(

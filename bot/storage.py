@@ -197,6 +197,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     subscription_status TEXT DEFAULT 'inactive',
     subscription_until TIMESTAMPTZ,
     outfit_requests_count INTEGER DEFAULT 0,
+    mannequin_free_count INTEGER DEFAULT 0,
     city TEXT DEFAULT 'Москва',
     lat DOUBLE PRECISION,
     lon DOUBLE PRECISION,
@@ -255,6 +256,10 @@ async def _init_pg() -> None:
     await _init_pg_pool()
     async with _pg_pool.acquire() as conn:
         await conn.execute(_PG_SCHEMA)
+        await conn.execute(
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS "
+            "mannequin_free_count INTEGER DEFAULT 0"
+        )
     logger.info("PostgreSQL schema initialized")
 
 
@@ -320,6 +325,7 @@ async def _init_sqlite() -> None:
                 subscription_status TEXT DEFAULT 'inactive',
                 subscription_until DATETIME,
                 outfit_requests_count INTEGER DEFAULT 0,
+                mannequin_free_count INTEGER DEFAULT 0,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -337,6 +343,10 @@ async def _init_sqlite() -> None:
             await connection.execute("ALTER TABLE user_profiles ADD COLUMN morning_push_enabled INTEGER DEFAULT 0")
         if "morning_push_hour" not in user_cols:
             await connection.execute("ALTER TABLE user_profiles ADD COLUMN morning_push_hour INTEGER DEFAULT 8")
+        if "mannequin_free_count" not in user_cols:
+            await connection.execute(
+                "ALTER TABLE user_profiles ADD COLUMN mannequin_free_count INTEGER DEFAULT 0"
+            )
 
         await connection.execute(
             """
