@@ -112,7 +112,7 @@ class MannequinImagePayloadTests(unittest.IsolatedAsyncioTestCase):
         for model in ("black-forest-labs/flux-3-image-klein", "flux-3-image-klein"):
             payload = await self._posted(model)
             self.assertEqual(payload["resolution"], "1K")
-            self.assertEqual(payload["aspect_ratio"], "1:1")
+            self.assertEqual(payload["aspect_ratio"], "3:4")
             self.assertNotIn("size", payload)
             self.assertNotIn("quality", payload)
             self.assertNotIn("response_format", payload)
@@ -120,15 +120,15 @@ class MannequinImagePayloadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_openai_gpt_image_2_keeps_pixel_size(self) -> None:
         payload = await self._posted("openai/gpt-image-2")
-        self.assertEqual(payload["size"], "1024x1024")
+        self.assertEqual(payload["size"], "1024x1536")
         self.assertNotIn("resolution", payload)
         self.assertNotIn("aspect_ratio", payload)
         self.assertNotIn("response_format", payload)
         self.assertNotIn("quality", payload)
 
-    async def test_gpt_image_keeps_wide_size_without_response_format(self) -> None:
+    async def test_gpt_image_uses_portrait_size_without_response_format(self) -> None:
         payload = await self._posted("gpt-image-1")
-        self.assertEqual(payload["size"], "1536x1024")
+        self.assertEqual(payload["size"], "1024x1536")
         self.assertNotIn("response_format", payload)
         self.assertNotIn("quality", payload)
 
