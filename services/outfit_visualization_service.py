@@ -11,6 +11,7 @@ import logging
 from io import BytesIO
 
 import httpx
+from bot.utils.dominant_color import extract_dominant_hex, format_color_lock
 from config.settings import settings
 from services.ai_http import ai_async_client
 
@@ -40,6 +41,10 @@ def _build_mannequin_prompt(description: str) -> str:
         "- Smooth egg-shaped heads, no face features\n"
         "- Metal circular base plates visible under each mannequin\n"
         "- Natural fabric draping, realistic textures and colors\n"
+        "- Garment colors on BOTH mannequins must match COLOR LOCK and the given hex codes\n"
+        "- Do not lighten, brighten, or shift the hue because of studio lighting\n"
+        "- Each hex code belongs to the named garment\n"
+        "- Realistic fabric, but true-to-color: not faded and not blown out\n"
         "- Soft diffused studio lighting, gentle shadows\n"
         "- Clean white background\n"
         "- Photo-realistic quality, fashion catalog style"
@@ -49,53 +54,86 @@ def _build_mannequin_prompt(description: str) -> str:
 # ─── Шаг 1: Vision-описание ───────────────────────────────
 
 
+_MANNEQUIN_CATEGORIES = ("top", "bottom", "dress", "onepiece", "outerwear", "shoes", "accessories")
+
+
+def _description_with_color_lock(vision: str, measured: list[tuple[str, str]]) -> str:
+    """Текст vision плюс измеренный COLOR LOCK. Без HEX и текста — пустая строка."""
+    text = (vision or "").strip()
+    if not measured:
+        return text
+    lock = format_color_lock(measured)
+    if text:
+        return f"{text}\n\n{lock}"
+    names = ", ".join(category for category, _hex_color in measured)
+    return f"Garments: {names}.\n\n{lock}"
+
+
 async def describe_items_for_mannequin(bot, items_payload: dict[str, list[str]]) -> str:
-    """Шаг 1: фото вещей → vision → детальное описание."""
-    if not settings.ai_api_key:
+    """Шаг 1: фото вещей → vision и измеренный HEX → описание для манекена."""
+    slots: list[tuple[str, str]] = []
+    for category in _MANNEQUIN_CATEGORIES:
+        for file_id in items_payload.get(category) or []:
+            slots.append((category, file_id))
+    slots = slots[:5]
+    if not slots:
         return ""
 
-    all_file_ids = []
-    for cat in ["top", "bottom", "dress", "onepiece", "outerwear", "shoes", "accessories"]:
-        all_file_ids.extend(items_payload.get(cat, []))
-    if not all_file_ids:
-        return ""
-
-    content_parts = [{"type": "text", "text": (
+    content_parts: list[dict] = [{"type": "text", "text": (
         "Ты модный стилист. Опиши КАЖДУЮ вещь на фото для художника, который нарисует манекен.\n"
+        "Каждое фото подписано категорией: top, bottom, dress, onepiece, outerwear, shoes, accessories.\n"
         "Для каждой вещи укажи:\n"
         "1. Тип (футболка, джинсы, кроссовки...)\n"
-        "2. Точный цвет и оттенок\n"
-        "3. Материал / текстура (хлопок, деним, кожа, вязаное...)\n"
-        "4. Крой и силуэт (oversize, приталенное, прямое, высокая посадка...)\n"
-        "5. Детали (принт, пуговицы, молния, карманы, лейблы...)\n"
-        "6. Как сидит: заправлено, навыпуск, длина\n"
-        "7. Вид сбоку: профиль этой вещи\n\n"
-        "Формат: пронумерованный список, по одной вещи."
+        "2. Точный оттенок по-английски, не одним словом blue, gray или green\n"
+        "3. Светлоту: light, medium или deep\n"
+        "4. Насыщенность: muted или vivid\n"
+        "5. Материал / текстура (хлопок, деним, кожа, вязаное...)\n"
+        "6. Крой и силуэт (oversize, приталенное, прямое, высокая посадка...)\n"
+        "7. Детали (принт, пуговицы, молния, карманы, лейблы...)\n"
+        "8. Как сидит: заправлено, навыпуск, длина\n"
+        "9. Вид сбоку: профиль этой вещи\n\n"
+        "Если называешь HEX, это только твоя оценка. "
+        "В конце будет блок с измеренным HEX — не заменяй его грубым названием цвета.\n"
+        "Формат: пронумерованный список, по одной вещи, с её категорией."
     )}]
+    measured: list[tuple[str, str]] = []
 
-    for file_id in all_file_ids[:5]:
+    for category, file_id in slots:
         try:
             photo_bytes = await download_telegram_photo(bot, file_id)
-            b64 = prepare_photo_for_api(photo_bytes)
-            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         except Exception:
             logger.exception("Failed to download photo %s", file_id)
+            continue
+        hex_color = extract_dominant_hex(photo_bytes)
+        if hex_color:
+            measured.append((category, hex_color))
+        if settings.ai_api_key:
+            b64 = prepare_photo_for_api(photo_bytes)
+            content_parts.append({"type": "text", "text": f"Category: {category}"})
+            content_parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            })
 
-    if len(content_parts) < 2:
-        return ""
-
-    try:
-        async with ai_async_client(60.0) as client:
-            resp = await client.post(
-                f"{settings.ai_api_base.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {settings.ai_api_key}", "Content-Type": "application/json"},
-                json={"model": settings.ai_model, "messages": [{"role": "user", "content": content_parts}], "max_tokens": 800},
-            )
-            resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"]
-    except Exception:
-        logger.exception("Vision description failed")
-        return ""
+    vision = ""
+    if settings.ai_api_key and len(content_parts) > 1:
+        try:
+            async with ai_async_client(60.0) as client:
+                resp = await client.post(
+                    f"{settings.ai_api_base.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.ai_api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": settings.ai_model,
+                        "messages": [{"role": "user", "content": content_parts}],
+                        "max_tokens": 800,
+                    },
+                )
+                resp.raise_for_status()
+                vision = resp.json()["choices"][0]["message"]["content"] or ""
+        except Exception:
+            logger.exception("Vision description failed")
+            vision = ""
+    return _description_with_color_lock(vision, measured)
 
 
 # ─── Шаг 2: Генерация картинки ────────────────────────────
