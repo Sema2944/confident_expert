@@ -290,14 +290,23 @@ def _color_component(
     rules: dict,
     issues: list[str],
 ) -> float:
+    """Монохром выше одного акцента, один акцент выше двух несвязанных ярких цветов."""
+    neutrals = set(rules["color"]["neutrals"]) | set(rules["color"]["near_neutrals_soft"])
     unique = set(families)
-    if _analogous(unique, rules) or len(vivid) <= 1:
+    if not unique or unique <= neutrals:
         value = 1.0
+    elif len(vivid) <= 1:
+        value = 0.86
     elif len(vivid) == 2 and _analogous(vivid, rules):
-        value = 0.9
+        value = 0.72
     else:
-        value = 0.55
+        value = 0.22
         issues.append("Два разных ярких акцента спорят между собой.")
+    if len(vivid) == 1:
+        accent = next(iter(vivid))
+        slots = [_slot(item) for item in items if _family_of(item) == accent]
+        if len(slots) >= 2 and any(slot in {"shoes", "accessories"} for slot in slots):
+            value = min(1.0, value + 0.08)
     prints = [item for item in items if _noticeable_print(item)]
     if len(prints) >= 2:
         value *= 0.65
@@ -306,23 +315,32 @@ def _color_component(
 
 
 def _formality_component(items: list[dict], occasion: str, rules: dict, issues: list[str]) -> float:
+    """Плавный штраф: расстояние до уровня повода и лишний разброс между вещами."""
     levels = [level for level in (formality_level_of(item) for item in items) if level is not None]
     if not levels:
         return 1.0
     spread = max(levels) - min(levels)
     targets = rules["formality"]["occasion_targets"].get(occasion)
-    outside = False
+    squared: list[int] = []
     if targets:
         low, high = int(targets[0]), int(targets[1])
-        outside = any(level < low or level > high for level in levels)
-    max_spread = int(rules["formality"]["max_spread"])
-    if spread > max_spread:
+        for level in levels:
+            if level < low:
+                distance = low - level
+            elif level > high:
+                distance = level - high
+            else:
+                distance = 0
+            squared.append(distance * distance)
+    # Худшая вещь, а не среднее: лишние спокойные вещи не прячут кроссовки.
+    worst_distance = max(squared) if squared else 0.0
+    extra_spread = max(0, spread - int(rules["formality"]["max_spread"]))
+    penalty = 0.18 * worst_distance + 0.28 * extra_spread
+    if extra_spread:
         issues.append("Вещи слишком разного уровня формальности.")
-        return 0.25 if outside else 0.4
-    if outside:
+    elif worst_distance >= 1:
         issues.append("Формальность не совпадает с поводом.")
-        return 0.55
-    return 1.0
+    return max(0.05, 1.0 - penalty)
 
 
 def _silhouette_component(slots: dict[str, list[dict]], issues: list[str]) -> float:
@@ -349,7 +367,10 @@ def _silhouette_component(slots: dict[str, list[dict]], issues: list[str]) -> fl
 def _season_component(items: list[dict], season: str, issues: list[str]) -> float:
     has_outer = any(_slot(item) == "outerwear" for item in items)
     if season == "winter":
-        return 1.0 if has_outer else 0.45
+        if has_outer:
+            return 1.0
+        issues.append("Зимой не хватает верхней одежды.")
+        return 0.45
     if season == "summer" and any(_heavy_outerwear(item) for item in items):
         issues.append("Тяжёлая верхняя одежда лишняя для лета.")
         return 0.2

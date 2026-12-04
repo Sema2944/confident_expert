@@ -12,5 +12,7 @@ USER:
 Occasion: {occasion}
 Season: {season}
 Count: {count}
+Each piece lists slot, item_id, and when known: type, color, formality, fit_volume, material.
+There are no photos.
 Candidates:
 {candidates_json}

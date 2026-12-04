@@ -1,8 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 from pathlib import Path
-import random
 
 from config.categories import category_from_item_type, normalize_category
 from config.settings import settings
@@ -37,6 +36,7 @@ class OutfitResult:
     styling_tip: str = ""
     low_score: bool = False
     candidate_id: int | None = None
+    garments: list[dict] = field(default_factory=list)
 
 
 # --- Фильтрация по occasion ---
@@ -256,17 +256,6 @@ def _payload_is_valid(items_payload: dict, items: list[dict], occasion: str) -> 
     return True
 
 
-def _composition_label(*, use_dress: bool, shoe: dict | None, outerwear: dict | None, accessory: dict | None) -> str:
-    parts = ["Платье" if use_dress else "Верх + низ"]
-    if shoe:
-        parts.append("обувь")
-    if outerwear:
-        parts.append("верхняя одежда")
-    if accessory:
-        parts.append("аксессуары")
-    return " + ".join(parts)
-
-
 def _filter_items_for_context(
     items: list[dict],
     occasion: str,
@@ -349,6 +338,9 @@ def _apply_recent_penalty(grouped: dict[str, list[dict]], recently_used: set[str
         grouped[category] = others + recent
 
 
+_REPEAT_PENALTY = 7.0
+
+
 def _head(items: list[dict], limit: int) -> list[dict]:
     return list(items)[:limit]
 
@@ -366,7 +358,7 @@ def _iter_slot_combos(grouped: dict[str, list[dict]], base_item: dict | None, ba
     if base_category == "accessory" and base_item is not None:
         accessory_opts: list[dict | None] = [base_item]
     else:
-        accessory_opts = accessories or [None]
+        accessory_opts = [None, *accessories]
     produced = 0
     limit = 360
 
@@ -419,11 +411,74 @@ class OutfitService:
             return original
         return None
 
-    @staticmethod
-    def _pick_with_offset(values: list[dict], offset: int) -> dict | None:
-        if not values:
+    def _garment_brief(self, item: dict | None, slot: str) -> dict | None:
+        """Текстовые атрибуты вещи для стилиста. Фото сюда не входят."""
+        if not item:
             return None
-        return values[offset % len(values)]
+        brief: dict = {"slot": slot}
+        file_id = self._preferred_file_id(item)
+        if file_id:
+            brief["item_id"] = file_id
+        for source, name in (
+            ("type", "type"),
+            ("primary_color", "color"),
+            ("formality", "formality"),
+            ("fit_volume", "fit_volume"),
+            ("material", "material"),
+        ):
+            value = item.get(source)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if not text or text.lower() in {"unknown", "none", "null"}:
+                continue
+            brief[name] = text
+        level = item.get("formality_level")
+        if isinstance(level, int) and not isinstance(level, bool):
+            brief["formality_level"] = level
+        return brief
+
+    def _non_base_ids(self, chosen: list[dict], base_item: dict | None) -> frozenset[str]:
+        base_ids = set()
+        base_files = set()
+        if base_item:
+            if base_item.get("id") is not None:
+                base_ids.add(base_item.get("id"))
+            base_file = self._preferred_file_id(base_item)
+            if base_file:
+                base_files.add(base_file)
+        keys: list[str] = []
+        for item in chosen:
+            if not item:
+                continue
+            if item.get("id") is not None and item.get("id") in base_ids:
+                continue
+            file_id = self._preferred_file_id(item)
+            if file_id and file_id in base_files:
+                continue
+            token = file_id or (f"id:{item.get('id')}" if item.get("id") is not None else "")
+            if token:
+                keys.append(token)
+        return frozenset(keys)
+
+    def _diversify(self, rows: list[tuple], base_item: dict | None, limit: int) -> list[tuple]:
+        """Штраф за повтор вещей между образами. При равной оценке порядок вставки не решает."""
+        pending = list(rows)
+        selected: list[tuple] = []
+        used: set[str] = set()
+        while pending and len(selected) < limit:
+            def rank(row: tuple) -> tuple:
+                scored, _result, chosen, fresh = row
+                keys = self._non_base_ids(chosen, base_item)
+                overlap = len(keys & used)
+                adjusted = float(scored.score or -1) - _REPEAT_PENALTY * overlap
+                return (fresh, adjusted, -overlap, tuple(sorted(keys)))
+
+            best = max(pending, key=rank)
+            selected.append(best)
+            used |= self._non_base_ids(best[2], base_item)
+            pending.remove(best)
+        return selected
 
     @staticmethod
     def _item_descriptor(item: dict | None, fallback: str) -> str:
@@ -591,81 +646,6 @@ class OutfitService:
 
         return open_results or results
 
-    def _build_one_outfit(
-        self,
-        grouped: dict[str, list[dict]],
-        item_offset: int,
-        occasion: str,
-        season: str,
-        index: int,
-    ) -> tuple[OutfitResult | None, list[dict]]:
-        """Строит один вариант образа. Возвращает (result, items_used)."""
-        tops = grouped.get("top", [])
-        bottoms = grouped.get("bottom", [])
-        dresses = grouped.get("onepiece", [])
-        outerwears = grouped.get("outerwear", [])
-        shoes = grouped.get("shoes", [])
-        accessories = grouped.get("accessory", [])
-        if occasion in _OFFICE_OCCASIONS:
-            bottoms = [item for item in bottoms if not is_office_forbidden_bottom(item)]
-            if not bottoms and not dresses:
-                return None, []
-
-        use_dress = bool(dresses and (not tops or not bottoms or item_offset % 2 == 1))
-
-        top = None if use_dress else self._pick_with_offset(tops, item_offset)
-        bottom = None if use_dress else self._pick_with_offset(bottoms, item_offset)
-        dress = self._pick_with_offset(dresses, item_offset) if use_dress else None
-
-        if use_dress and not dress:
-            return None, []
-        if not use_dress and (not top or not bottom):
-            return None, []
-
-        shoe = self._pick_with_offset(shoes, item_offset) if shoes else None
-        outerwear = self._pick_with_offset(outerwears, item_offset) if outerwears else None
-        accessory = self._pick_with_offset(accessories, item_offset) if accessories else None
-
-        outfit_items = [i for i in [top, bottom, dress, shoe, outerwear, accessory] if i]
-
-        top_file_id = self._preferred_file_id(top)
-        bottom_file_id = self._preferred_file_id(bottom)
-        dress_file_id = self._preferred_file_id(dress)
-        outerwear_file_id = self._preferred_file_id(outerwear)
-        shoe_file_id = self._preferred_file_id(shoe)
-        accessory_file_id = self._preferred_file_id(accessory)
-
-        items_payload = {
-            "top": [top_file_id] if top_file_id else [],
-            "bottom": [bottom_file_id] if bottom_file_id else [],
-            "dress": [dress_file_id] if dress_file_id else [],
-            "outerwear": [outerwear_file_id] if outerwear_file_id else [],
-            "shoes": [shoe_file_id] if shoe_file_id else [],
-            "accessories": [accessory_file_id] if accessory_file_id else [],
-        }
-
-        description = (
-            f"Образ {index + 1}: {OCCASION_LABELS_RU.get(occasion, occasion)} · {SEASON_LABELS_RU.get(season, season)}. "
-            f"{_composition_label(use_dress=use_dress, shoe=shoe, outerwear=outerwear, accessory=accessory)}."
-        )
-
-        image_prompt = self._build_image_prompt(
-            top=top, bottom=bottom, dress=dress,
-            outerwear=outerwear, shoes=shoe, accessory=accessory,
-        )
-        if not _slots_are_valid(
-            [top, bottom, dress, shoe, outerwear, accessory],
-            bottom=bottom, dress=dress, shoe=shoe, occasion=occasion,
-        ):
-            return None, []
-
-        result = OutfitResult(
-            description=description,
-            items=items_payload,
-            image_prompt=image_prompt,
-        )
-        return result, outfit_items
-
     def _ranked_outfit_candidates(
         self,
         items: list[dict],
@@ -729,6 +709,18 @@ class OutfitService:
             why = explain_score(scored)
             low = float(scored.score) < show_threshold()
             description = f"Сочетание слабее обычного.\n{why}" if low else why
+            garments = [
+                brief
+                for brief in (
+                    self._garment_brief(top, "top"),
+                    self._garment_brief(bottom, "bottom"),
+                    self._garment_brief(dress, "dress"),
+                    self._garment_brief(shoe, "shoes"),
+                    self._garment_brief(outerwear, "outerwear"),
+                    self._garment_brief(accessory, "accessories"),
+                )
+                if brief
+            ]
             result = OutfitResult(
                 description=description,
                 items=payload,
@@ -740,15 +732,11 @@ class OutfitService:
                 score=float(scored.score),
                 issues=list(scored.issues),
                 low_score=low,
+                garments=garments,
             )
             fresh = 0 if _core_is_excluded(core, exclude_file_ids) else 1
             by_core[core] = (scored, result, chosen, fresh)
-        ranked = sorted(
-            by_core.values(),
-            key=lambda row: (row[3], float(row[0].score or -1)),
-            reverse=True,
-        )
-        return ranked[:limit]
+        return self._diversify(list(by_core.values()), base_item, limit)
 
     async def _generate_outfits_local(
         self,
@@ -771,154 +759,6 @@ class OutfitService:
             limit=max(count, llm_top_k()),
         )
         return [row[1] for row in ranked[:count]]
-
-    def _build_one_outfit_with_base(
-        self,
-        grouped: dict[str, list[dict]],
-        base_item: dict,
-        base_category: str,
-        occasion: str,
-        season: str,
-        index: int,
-        exclude_item_ids: set[int] | None = None,
-    ) -> tuple[OutfitResult | None, list[dict]]:
-        """Build one outfit around a fixed base item."""
-        if base_category == "shoes" or is_shoe_item(base_item):
-            return None, []
-        if occasion in _OFFICE_OCCASIONS and is_office_forbidden_bottom(base_item):
-            return None, []
-        exclude = exclude_item_ids or set()
-
-        def _already_used(item: dict, base_items: list[dict]) -> bool:
-            current_ids = {picked.get("id") for picked in base_items if picked.get("id") is not None}
-            current_files = set()
-            for picked in base_items:
-                for key in ("processed_file_id", "telegram_file_id"):
-                    if picked.get(key):
-                        current_files.add(picked.get(key))
-            if item.get("id") is not None and item.get("id") in current_ids:
-                return True
-            for key in ("processed_file_id", "telegram_file_id"):
-                if item.get(key) and item.get(key) in current_files:
-                    return True
-            return False
-
-        def _pick_best(items_list: list[dict], base_items: list[dict]) -> dict | None:
-            available = [
-                i for i in items_list
-                if i.get("id") not in exclude and not _already_used(i, base_items)
-            ]
-            if not available:
-                available = [i for i in items_list if not _already_used(i, base_items)]
-            if not available:
-                return None
-            # Score by color compatibility with base
-            scored = []
-            for item in available:
-                test_outfit = base_items + [item]
-                score = _color_compatibility_score(test_outfit) + random.random() * 0.1
-                scored.append((score, item))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            return scored[0][1]
-
-        tops = grouped.get("top", [])
-        bottoms = grouped.get("bottom", [])
-        dresses = grouped.get("onepiece", [])
-        outerwears = grouped.get("outerwear", [])
-        shoes = grouped.get("shoes", [])
-        accessories = grouped.get("accessory", [])
-        if occasion in _OFFICE_OCCASIONS:
-            bottoms = [item for item in bottoms if not is_office_forbidden_bottom(item)]
-
-        # Determine outfit structure based on base category
-        top = bottom = dress = shoe = outerwear = accessory = None
-        base_items_so_far = [base_item]
-
-        if base_category == "onepiece":
-            dress = base_item
-        elif base_category == "bottom":
-            bottom = base_item
-            top = _pick_best(tops, base_items_so_far)
-            if top:
-                base_items_so_far.append(top)
-        elif base_category == "top":
-            top = base_item
-            bottom = _pick_best(bottoms, base_items_so_far)
-            if bottom:
-                base_items_so_far.append(bottom)
-        elif base_category == "outerwear":
-            outerwear = base_item
-            # Need top+bottom or dress
-            if dresses:
-                dress = _pick_best(dresses, base_items_so_far)
-                if dress:
-                    base_items_so_far.append(dress)
-            if not dress:
-                top = _pick_best(tops, base_items_so_far)
-                if top:
-                    base_items_so_far.append(top)
-                bottom = _pick_best(bottoms, base_items_so_far)
-                if bottom:
-                    base_items_so_far.append(bottom)
-
-        # Fill missing required slots
-        if not shoe and base_category != "shoes":
-            shoe = _pick_best(shoes, base_items_so_far)
-            if shoe:
-                base_items_so_far.append(shoe)
-
-        if not dress and not top and base_category not in ("top", "onepiece"):
-            top = _pick_best(tops, base_items_so_far)
-            if top:
-                base_items_so_far.append(top)
-        if not dress and not bottom and base_category not in ("bottom", "onepiece"):
-            bottom = _pick_best(bottoms, base_items_so_far)
-            if bottom:
-                base_items_so_far.append(bottom)
-
-        if not dress and not (top and bottom):
-            # Try dress as fallback
-            dress = _pick_best(dresses, base_items_so_far)
-            if dress:
-                base_items_so_far.append(dress)
-            if not dress:
-                return None, []
-
-        # Optional outerwear for winter
-        if not outerwear and season == "winter" and outerwears and base_category != "outerwear":
-            outerwear = _pick_best(outerwears, base_items_so_far)
-            if outerwear:
-                base_items_so_far.append(outerwear)
-
-        # Optional accessory
-        if accessories and base_category != "accessory":
-            accessory = _pick_best(accessories, base_items_so_far)
-
-        outfit_items = [i for i in [top, bottom, dress, shoe, outerwear, accessory] if i]
-        items_payload = {
-            "top": [self._preferred_file_id(top)] if self._preferred_file_id(top) else [],
-            "bottom": [self._preferred_file_id(bottom)] if self._preferred_file_id(bottom) else [],
-            "dress": [self._preferred_file_id(dress)] if self._preferred_file_id(dress) else [],
-            "outerwear": [self._preferred_file_id(outerwear)] if self._preferred_file_id(outerwear) else [],
-            "shoes": [self._preferred_file_id(shoe)] if self._preferred_file_id(shoe) else [],
-            "accessories": [self._preferred_file_id(accessory)] if self._preferred_file_id(accessory) else [],
-        }
-
-        use_dress = dress is not None
-        description = (
-            f"Образ {index + 1}: {OCCASION_LABELS_RU.get(occasion, occasion)} · {SEASON_LABELS_RU.get(season, season)}. "
-            f"{_composition_label(use_dress=use_dress, shoe=shoe, outerwear=outerwear, accessory=accessory)}."
-        )
-        image_prompt = self._build_image_prompt(
-            top=top, bottom=bottom, dress=dress,
-            outerwear=outerwear, shoes=shoe, accessory=accessory,
-        )
-        if not _slots_are_valid(
-            [top, bottom, dress, shoe, outerwear, accessory],
-            bottom=bottom, dress=dress, shoe=shoe, occasion=occasion,
-        ):
-            return None, []
-        return OutfitResult(description=description, items=items_payload, image_prompt=image_prompt), outfit_items
 
     async def _feedback_sets(self, user_id: int | None) -> tuple[set[str], set[str]]:
         liked: set[str] = set()
@@ -956,7 +796,7 @@ class OutfitService:
                 "candidate_id": index,
                 "score": outfit.score,
                 "issues": outfit.issues or [],
-                "items": outfit.items,
+                "pieces": outfit.garments,
             })
         user = user_template.format(
             occasion=occasion,

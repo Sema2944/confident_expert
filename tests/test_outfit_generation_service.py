@@ -27,7 +27,7 @@ class OutfitGenerationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outfits[0].items["top"], ["top-1"])
         self.assertEqual(outfits[0].items["bottom"], ["bottom-1"])
         self.assertEqual(outfits[0].items["shoes"], ["shoe-1"])
-        self.assertEqual(outfits[0].items["accessories"], ["acc-1"])
+        self.assertEqual(outfits[0].items["accessories"], [])
 
     async def test_generates_outfit_with_russian_category_names(self) -> None:
         service = OutfitService()

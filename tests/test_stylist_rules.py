@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from services.outfit_generation_service import OutfitService, _color_compatibility_score
 from services.outfit_visualization_service import MannequinBrief
-from services.stylist_rules import score_outfit
+from services.stylist_rules import score_outfit, show_threshold
 
 
 def _piece(item_id: int, category: str, file_id: str, **extra) -> dict:
@@ -85,6 +85,45 @@ class ScoreOutfitTests(unittest.TestCase):
         self.assertGreater(result.score or 0, 0)
         self.assertEqual(_color_compatibility_score(items), 1.0)
 
+    def test_loafers_score_above_sneakers_with_office_trousers(self) -> None:
+        shirt = _piece(1, "top", "shirt", type="shirt", primary_color="white", formality="office")
+        trousers = _piece(2, "bottom", "pants", type="trousers", primary_color="black", formality="office")
+        loafers = score_outfit(
+            [shirt, trousers, _piece(3, "shoes", "loafers", type="loafers", primary_color="black", formality="office")],
+            occasion="work_office",
+            season="all",
+        )
+        sneakers = score_outfit(
+            [shirt, trousers, _piece(4, "shoes", "sneakers", type="sneakers", primary_color="purple", formality="sport")],
+            occasion="work_office",
+            season="all",
+        )
+        self.assertFalse(loafers.rejected)
+        self.assertFalse(sneakers.rejected)
+        self.assertGreater(loafers.score, sneakers.score)
+        self.assertGreater(loafers.components["formality_match"], sneakers.components["formality_match"])
+        self.assertGreater(loafers.components["color_palette"], sneakers.components["color_palette"])
+
+    def test_unrelated_accents_stay_under_the_show_threshold(self) -> None:
+        items = [
+            _piece(1, "top", "white-shirt", type="shirt", primary_color="white", formality="office"),
+            _piece(2, "bottom", "green-skirt", type="skirt", primary_color="green", formality="casual"),
+            _piece(3, "shoes", "purple-sneakers", type="sneakers", primary_color="purple", formality="sport"),
+        ]
+        result = score_outfit(items, occasion="casual", season="all")
+        self.assertFalse(result.rejected)
+        self.assertLess(result.score, show_threshold())
+        self.assertTrue(any("акцент" in issue for issue in result.issues))
+
+    def test_winter_without_outerwear_is_explained(self) -> None:
+        items = [
+            _piece(1, "top", "shirt", type="shirt", primary_color="white"),
+            _piece(2, "bottom", "pants", type="trousers", primary_color="black"),
+        ]
+        result = score_outfit(items, occasion="casual", season="winter")
+        self.assertFalse(result.rejected)
+        self.assertTrue(any("верхн" in issue.lower() for issue in result.issues))
+
 
 class OutfitChoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_scorer_prefers_a_coherent_outfit(self) -> None:
@@ -108,7 +147,7 @@ class OutfitChoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_stylist_keeps_only_candidate_ids_and_why(self) -> None:
         service = OutfitService()
         items = [
-            _piece(1, "top", "top-1", type="shirt", primary_color="white"),
+            _piece(1, "top", "top-1", type="shirt", primary_color="white", fit_volume="fitted", material="cotton"),
             _piece(2, "top", "top-2", type="shirt", primary_color="black"),
             _piece(3, "bottom", "bottom-1", type="trousers", primary_color="black"),
             _piece(4, "shoes", "shoe-1", type="loafers", primary_color="black"),
@@ -147,6 +186,64 @@ class OutfitChoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0]["role"], "system")
         self.assertEqual(messages[1]["role"], "user")
         self.assertEqual(captured["body"]["temperature"], 0.3)
+        user_text = messages[1]["content"]
+        self.assertIn("shirt", user_text)
+        self.assertIn("white", user_text)
+        self.assertIn("cotton", user_text)
+        self.assertIn("fitted", user_text)
+        self.assertNotIn("http", user_text)
+
+    async def test_accessory_can_be_absent_and_a_helpful_one_is_kept(self) -> None:
+        service = OutfitService()
+        plain = [
+            _piece(1, "bottom", "pants", type="trousers", primary_color="black", formality="office"),
+            _piece(2, "top", "shirt", type="shirt", primary_color="white", formality="office"),
+            _piece(3, "shoes", "loafers", type="loafers", primary_color="black", formality="office"),
+            _piece(4, "accessory", "purple-bag", type="bag", primary_color="purple", formality="sport"),
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            skipped = await service.generate_outfits_around_base(
+                plain, base_item_id=1, occasion="work_office", season="all", count=1,
+            )
+        self.assertEqual(skipped[0].items["accessories"], [])
+
+        helpful = [
+            _piece(1, "bottom", "pants", type="trousers", primary_color="black", formality="office"),
+            _piece(2, "top", "shirt", type="shirt", primary_color="white", formality="office"),
+            _piece(3, "shoes", "red-loafers", type="loafers", primary_color="red", formality="office"),
+            _piece(4, "accessory", "red-bag", type="bag", primary_color="red", formality="office"),
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            kept = await service.generate_outfits_around_base(
+                helpful, base_item_id=1, occasion="work_office", season="all", count=1,
+            )
+        self.assertEqual(kept[0].items["accessories"], ["red-bag"])
+
+    async def test_three_outfits_do_not_repeat_items_except_the_base(self) -> None:
+        service = OutfitService()
+        items = [
+            _piece(1, "bottom", "pants", type="trousers", primary_color="black", formality="casual"),
+            _piece(2, "top", "top-white", type="shirt", primary_color="white", formality="casual"),
+            _piece(3, "top", "top-black", type="shirt", primary_color="black", formality="casual"),
+            _piece(4, "top", "top-gray", type="shirt", primary_color="gray", formality="casual"),
+            _piece(5, "shoes", "shoe-black", type="loafers", primary_color="black", formality="casual"),
+            _piece(6, "shoes", "shoe-white", type="loafers", primary_color="white", formality="casual"),
+            _piece(7, "shoes", "shoe-brown", type="loafers", primary_color="brown", formality="casual"),
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            outfits = await service.generate_outfits_around_base(
+                items, base_item_id=1, occasion="casual", season="all", count=3,
+            )
+        self.assertEqual(len(outfits), 3)
+        seen: list[str] = []
+        for outfit in outfits:
+            self.assertEqual(outfit.items["bottom"], ["pants"])
+            for slot, values in outfit.items.items():
+                if slot == "bottom":
+                    continue
+                for file_id in values:
+                    self.assertNotIn(file_id, seen)
+                    seen.append(file_id)
 
     async def test_foreign_candidate_falls_back_without_raising(self) -> None:
         service = OutfitService()
