@@ -780,6 +780,14 @@ def _build_item_payload(row: dict) -> dict[str, str | int | None]:
         "season": metadata.get("season", "unknown"),
         "formality": metadata.get("formality", "unknown"),
         "gender_hint": metadata.get("gender_hint", "unknown"),
+        "fit_volume": metadata.get("fit_volume", "unknown"),
+        "length": metadata.get("length", "unknown"),
+        "material": metadata.get("material", "unknown"),
+        "lightness": metadata.get("lightness", "unknown"),
+        "saturation": metadata.get("saturation", "unknown"),
+        "color_temperature": metadata.get("color_temperature", "unknown"),
+        "pattern_scale": metadata.get("pattern_scale", "unknown"),
+        "formality_level": metadata.get("formality_level"),
     }
 
 

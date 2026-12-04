@@ -78,6 +78,15 @@ def wardrobe_view_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def mannequin_review_keyboard(*, can_improve: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if can_improve:
+        rows.append([InlineKeyboardButton(text="Улучшить образ", callback_data="outfit:improve")])
+    rows.append([InlineKeyboardButton(text="Всё равно нарисовать", callback_data="outfit:draw_anyway")])
+    rows.append([InlineKeyboardButton(text="Отмена", callback_data="outfit:skip_draw")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def outfit_reaction_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

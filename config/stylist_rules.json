@@ -1,0 +1,135 @@
+{
+  "version": 0,
+  "status": "draft",
+  "item_attributes": {
+    "existing": [
+      "category",
+      "type",
+      "primary_color",
+      "secondary_color",
+      "pattern",
+      "season",
+      "formality"
+    ],
+    "add_to_item_analysis": {
+      "color_family": [
+        "white",
+        "cream",
+        "beige",
+        "camel",
+        "gray",
+        "black",
+        "navy",
+        "blue",
+        "light_blue",
+        "brown",
+        "khaki",
+        "olive",
+        "green",
+        "red",
+        "burgundy",
+        "pink",
+        "yellow",
+        "orange",
+        "purple",
+        "multicolor"
+      ],
+      "color_temperature": ["warm", "cool", "neutral"],
+      "lightness": ["light", "medium", "deep"],
+      "saturation": ["muted", "vivid"],
+      "fit_volume": ["fitted", "regular", "relaxed", "oversized"],
+      "length": ["cropped", "waist", "hip", "knee", "midi", "ankle", "floor"],
+      "material": [
+        "cotton",
+        "denim",
+        "knit",
+        "wool",
+        "leather",
+        "suede",
+        "silk",
+        "linen",
+        "satin",
+        "synthetic",
+        "unknown"
+      ],
+      "pattern_scale": ["none", "small", "medium", "large"],
+      "formality_level": {
+        "1": "athletic",
+        "2": "casual",
+        "3": "smart_casual",
+        "4": "business",
+        "5": "formal"
+      }
+    }
+  },
+  "color": {
+    "neutrals": [
+      "black",
+      "white",
+      "gray",
+      "grey",
+      "cream",
+      "beige",
+      "camel",
+      "navy",
+      "brown",
+      "khaki",
+      "taupe"
+    ],
+    "near_neutrals_soft": ["light_blue", "olive"],
+    "max_non_neutral_colors": 2,
+    "max_total_color_families": 3,
+    "palettes_allowed": [
+      "neutral_base_plus_accent",
+      "monochrome",
+      "analogous",
+      "deliberate_contrast"
+    ],
+    "analogous_groups": [
+      ["blue", "light_blue", "navy"],
+      ["burgundy", "red", "brown"],
+      ["olive", "khaki", "green", "brown"],
+      ["beige", "camel", "cream", "brown"],
+      ["pink", "red", "burgundy"]
+    ],
+    "pattern_rule": "one_noticeable_print",
+    "black_brown_navy": "ok"
+  },
+  "formality": {
+    "legacy_map": {"sport": 1, "casual": 2, "smart": 3, "office": 4},
+    "occasion_targets": {
+      "work_office": [3, 4],
+      "interview": [3, 4],
+      "date": [3, 4],
+      "party": [3, 5],
+      "going_out": [3, 4],
+      "walk": [2, 3],
+      "casual": [2, 3],
+      "sport_active": [1, 2],
+      "sport_travel": [1, 2]
+    },
+    "max_spread": 1,
+    "office_forbidden_bottoms": ["leggings", "joggers", "sweatpants", "shorts"]
+  },
+  "season": {
+    "winter_requires_outerwear_if_present": true,
+    "summer_penalize_heavy_outerwear": true
+  },
+  "scoring": {
+    "weights": {
+      "color_palette": 30,
+      "formality_match": 25,
+      "silhouette_balance": 20,
+      "season_weather": 15,
+      "texture_variety": 5,
+      "novelty_and_likes": 5
+    },
+    "hard_reject": [
+      "missing_bottom_and_dress",
+      "duplicate_slot",
+      "office_forbidden_bottom",
+      "three_or_more_vivid_non_neutral_colors"
+    ],
+    "thresholds": {"show_if_score_gte": 60, "rerank_with_llm_top_k": 6}
+  }
+}
