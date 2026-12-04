@@ -8,7 +8,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 
 from bot.keyboards import (
     after_like_keyboard, after_why_keyboard, base_item_select_keyboard,
-    menu_keyboard, occasion_keyboard, outfit_choice_keyboard,
+    mannequin_review_keyboard, menu_keyboard, occasion_keyboard, outfit_choice_keyboard,
     outfit_reaction_keyboard, season_keyboard,
 )
 from bot.routers.payment import club_paywall
@@ -29,12 +29,14 @@ from services.outfit_generation_service import (
     ADD_TOP_MESSAGE,
     OutfitResult,
     OutfitService,
+    effective_category,
     is_office_forbidden_bottom,
     is_shoe_item,
     outfit_requirement_messages,
 )
 from services.outfit_service import OutfitImageService
 from services.outfit_visualization_service import describe_items_for_mannequin, generate_mannequin_image
+from services.stylist_rules import explain_score, score_outfit, show_threshold, suggest_one_swap
 from services.visual_search_service import STORES, build_affiliate_link
 from bot.utils.retry import safe_answer_photo
 from bot.utils.translate import is_ascii_name, translate_color, translate_item_type
@@ -106,6 +108,9 @@ async def _remember_outfit(
     occasion_code: str,
     season: str,
     image_prompt: str | None,
+    why: str = "",
+    issues: list[str] | None = None,
+    score: float | None = None,
 ) -> None:
     await state.update_data(
         last_outfit_items_payload=items_payload,
@@ -113,6 +118,9 @@ async def _remember_outfit(
         last_occasion_code=occasion_code,
         last_season=season,
         last_image_prompt=image_prompt,
+        last_outfit_why=why,
+        last_outfit_issues=list(issues or []),
+        last_outfit_score=score,
     )
 
 
@@ -238,6 +246,8 @@ async def _generate_and_show_outfit(
         shown_count += 1
         # Собираем детали вещей для «Почему так»
         items_details = _extract_items_details(items, outfit.items)
+        if outfit.description:
+            await message.answer(outfit.description)
         await _remember_outfit(
             state=state,
             items_payload=outfit.items,
@@ -245,6 +255,9 @@ async def _generate_and_show_outfit(
             occasion_code=occasion_code,
             season=season,
             image_prompt=outfit.image_prompt,
+            why=outfit.why or outfit.description,
+            issues=outfit.issues,
+            score=outfit.score,
         )
         await _log_outfit_event("outfit_shown", message, occasion=occasion_code, season=season)
         await _send_outfit_reaction_prompt(message)
@@ -314,50 +327,63 @@ def _extract_items_details(
     return details
 
 
+def _items_from_payload(all_items: list[dict], items_payload: dict) -> list[dict]:
+    by_file: dict[str, dict] = {}
+    for item in all_items:
+        for key in ("processed_file_id", "telegram_file_id"):
+            file_id = item.get(key)
+            if isinstance(file_id, str) and file_id:
+                by_file[file_id] = item
+    found: list[dict] = []
+    seen: set[int] = set()
+    for file_ids in (items_payload or {}).values():
+        for file_id in file_ids or []:
+            item = by_file.get(file_id)
+            if item is None or id(item) in seen:
+                continue
+            seen.add(id(item))
+            found.append(item)
+    return found
+
+
+def _payload_from_items(items: list[dict]) -> dict[str, list[str]]:
+    payload = {slot: [] for slot in ("top", "bottom", "dress", "outerwear", "shoes", "accessories")}
+    for item in items:
+        category = effective_category(item)
+        slot = {"onepiece": "dress", "accessory": "accessories"}.get(category or "", category or "")
+        file_id = item.get("processed_file_id") or item.get("telegram_file_id")
+        if slot in payload and isinstance(file_id, str) and file_id:
+            payload[slot].append(file_id)
+    return payload
+
+
 def _build_why_text(
     items_details: dict[str, dict],
     occasion_code: str,
+    why: str = "",
+    issues: list[str] | None = None,
 ) -> str:
-    """Строит объяснение на основе реальных атрибутов вещей."""
-    parts = []
-    occasion_label = OCCASION_TITLES.get(occasion_code, "образ")
-    parts.append(f"Вот почему этот {occasion_label.lower()} работает:")
+    """Объяснение стилиста или замечания оценки. Цвета показываем по-русски."""
+    if why:
+        lines = [why]
+        for issue in issues or []:
+            if issue and issue not in why:
+                lines.append(issue)
+        return "\n\n".join(lines[:4])
 
-    # Анализ цветовой палитры
     colors = []
     for details in items_details.values():
         color = (details.get("primary_color") or "").strip()
         if color and color.lower() != "unknown":
-            shown = translate_color(color) or color
-            colors.append(shown)
-
-    neutral = [c for c in colors if c.lower() in _NEUTRAL_COLORS or translate_color(c).lower() in _NEUTRAL_COLORS]
-    accent = [c for c in colors if c not in neutral]
-
-    if neutral and accent:
-        parts.append(
-            f"Нейтральная база ({', '.join(set(neutral))}) + акцент ({', '.join(set(accent))}) "
-            "— классическое сочетание, которое всегда читается."
-        )
-    elif neutral and not accent:
-        parts.append(f"Монохромная палитра ({', '.join(set(neutral))}) — собранный и уверенный образ.")
-    elif accent:
-        parts.append(f"Акцентные цвета ({', '.join(set(accent))}) задают настроение.")
-
-    # Анализ по occasion
-    if occasion_code in ("work_office", "interview"):
-        parts.append("Для офиса важна аккуратность силуэта и сдержанность — этот набор не перетягивает внимание.")
-    elif occasion_code == "date":
-        parts.append("На свидание важно выглядеть ухоженно и женственно — этот образ подчёркивает стиль без лишних усилий.")
-    elif occasion_code == "party":
-        parts.append("Для вечеринки образ должен быть запоминающимся, но гармоничным — здесь это соблюдено.")
-    elif occasion_code in ("walk", "sport_travel"):
-        parts.append("Для прогулки нужен комфорт и свобода движений — эти вещи позволяют чувствовать себя легко.")
-    elif occasion_code == "sport_active":
-        parts.append("Спортивный образ — это функциональность плюс стиль. Этот набор выглядит собранно и удобно.")
-    elif occasion_code == "going_out":
-        parts.append("Для выхода важно выглядеть выразительно, но не перегружено — здесь это соблюдено.")
-
+            colors.append(translate_color(color) or color)
+    parts = []
+    if colors:
+        parts.append("Цвета: " + ", ".join(dict.fromkeys(colors)) + ".")
+    for issue in issues or []:
+        parts.append(issue)
+    if not parts:
+        label = OCCASION_TITLES.get(occasion_code, "образ")
+        parts.append(f"Это {label.lower()}, собранный из ваших вещей.")
     return "\n\n".join(parts)
 
 
@@ -414,7 +440,12 @@ async def why_outfit(callback: CallbackQuery, state: FSMContext) -> None:
 
         if callback.message:
             await callback.message.answer(
-                _build_why_text(items_details, occasion_code),
+                _build_why_text(
+                    items_details,
+                    occasion_code,
+                    why=data.get("last_outfit_why") or "",
+                    issues=data.get("last_outfit_issues") or [],
+                ),
                 reply_markup=after_why_keyboard(),
             )
             await _log_outfit_event("outfit_why", callback.message)
@@ -578,11 +609,54 @@ async def visualize_outfit_from_list(callback: CallbackQuery, state: FSMContext)
         await callback.message.answer("Не вижу этот образ для визуализации.")
         return
     items_payload, image_prompt = resolved
+    chosen = (data.get("multi_outfits") or [])[number - 1] or {}
     await state.update_data(
         last_outfit_items_payload=items_payload,
         last_image_prompt=image_prompt,
+        last_outfit_why=chosen.get("why") or "",
+        last_outfit_issues=chosen.get("issues") or [],
+        last_outfit_score=chosen.get("score"),
     )
     await visualize_outfit(callback, state)
+
+
+async def _stop_weak_mannequin(callback: CallbackQuery, state: FSMContext, data: dict, items_payload: dict) -> bool:
+    """True — манекен не рисуем, пользователю показана развилка."""
+    if data.get("mannequin_force"):
+        await state.update_data(mannequin_force=False)
+        return False
+    wardrobe = await get_items(callback.from_user.id)
+    outfit_items = _items_from_payload(wardrobe, items_payload)
+    if not outfit_items:
+        return False
+    occasion = data.get("last_occasion_code") or "casual"
+    season = data.get("last_season") or "all"
+    scored = score_outfit(outfit_items, occasion=occasion, season=season)
+    weak = scored.rejected or (scored.score is not None and scored.score < show_threshold())
+    if not weak:
+        return False
+    swap = suggest_one_swap(
+        outfit_items,
+        wardrobe,
+        occasion=occasion,
+        season=season,
+        base_item_id=data.get("last_base_item_id"),
+    )
+    notes = (scored.issues or [explain_score(scored)])[:3]
+    lines = ["Этот образ лучше не рисовать на манекене:", *[f"• {note}" for note in notes]]
+    if swap is None:
+        lines.append("Замены одной вещи, которая улучшит образ, не нашла.")
+        await state.update_data(pending_swap_add_id=None, pending_swap_remove_id=None)
+    else:
+        await state.update_data(
+            pending_swap_add_id=swap.add_item.get("id"),
+            pending_swap_remove_id=swap.remove_id,
+        )
+    await callback.message.answer(
+        "\n".join(lines),
+        reply_markup=mannequin_review_keyboard(can_improve=swap is not None),
+    )
+    return True
 
 
 @router.callback_query(F.data == "outfit:visualize")
@@ -612,6 +686,9 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                 "✨ Визуализация на манекене входит в клуб.\n\n" + text,
                 reply_markup=keyboard,
             )
+            return
+
+        if await _stop_weak_mannequin(callback, state, data, items_payload):
             return
 
         await callback.message.answer("Готовлю визуализацию на манекене… Это займёт 15–30 секунд.")
@@ -695,6 +772,91 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         await _log_outfit_event("outfit_visualize", callback.message, premium=is_premium)
     except Exception:
         logging.exception("Failed to handle outfit visualize callback")
+
+
+@router.callback_query(F.data == "outfit:draw_anyway")
+async def draw_mannequin_anyway(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(mannequin_force=True)
+    await visualize_outfit(callback, state)
+
+
+@router.callback_query(F.data == "outfit:skip_draw")
+async def skip_mannequin(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    await state.update_data(pending_swap_add_id=None, pending_swap_remove_id=None)
+    if callback.message:
+        await callback.message.answer("Манекен не рисую.")
+
+
+@router.callback_query(F.data == "outfit:improve")
+async def improve_outfit_before_mannequin(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message:
+        return
+    data = await state.get_data()
+    wardrobe = await get_items(callback.from_user.id)
+    current = _items_from_payload(wardrobe, data.get("last_outfit_items_payload") or {})
+    add_item = next((item for item in wardrobe if item.get("id") == data.get("pending_swap_add_id")), None)
+    remove_id = data.get("pending_swap_remove_id")
+    if add_item is None or not current:
+        await callback.message.answer(
+            "Замены одной вещи, которая улучшит образ, не нашла.",
+            reply_markup=mannequin_review_keyboard(can_improve=False),
+        )
+        return
+    replaced = False
+    updated: list[dict] = []
+    for item in current:
+        if not replaced and item.get("id") == remove_id:
+            updated.append(add_item)
+            replaced = True
+        else:
+            updated.append(item)
+    if not replaced:
+        await callback.message.answer(
+            "Замены одной вещи, которая улучшит образ, не нашла.",
+            reply_markup=mannequin_review_keyboard(can_improve=False),
+        )
+        return
+    payload = _payload_from_items(updated)
+    occasion = data.get("last_occasion_code") or "casual"
+    season = data.get("last_season") or "all"
+    scored = score_outfit(updated, occasion=occasion, season=season)
+    why = explain_score(scored)
+    details = _extract_items_details(wardrobe, payload)
+    await _remember_outfit(
+        state,
+        payload,
+        details,
+        occasion,
+        season,
+        data.get("last_image_prompt"),
+        why=why,
+        issues=scored.issues,
+        score=scored.score,
+    )
+    await state.update_data(pending_swap_add_id=None, pending_swap_remove_id=None, mannequin_force=False)
+    collage = await outfit_image_service.render_outfit_image(
+        bot=callback.message.bot,
+        items_payload=payload,
+        s3_items=None,
+    )
+    if collage:
+        await safe_answer_photo(
+            callback.message,
+            photo=BufferedInputFile(collage, filename="outfit_improved.png"),
+        )
+    await callback.message.answer(why)
+    await callback.message.answer(
+        "Нарисовать манекен уже по этому составу?",
+        reply_markup=outfit_reaction_keyboard(),
+    )
 
 
 @router.message(F.text.in_({"✨ Собрать образ", "👗 Собрать образы", "Образы"}))
@@ -909,6 +1071,9 @@ async def _generate_and_show_multi_outfits(
             "items_payload": outfit.items,
             "items_details": _extract_items_details(items, outfit.items),
             "image_prompt": outfit.image_prompt,
+            "why": outfit.why or outfit.description,
+            "issues": outfit.issues or [],
+            "score": outfit.score,
         })
 
     await state.update_data(

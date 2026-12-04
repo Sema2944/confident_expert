@@ -503,17 +503,17 @@ class OutfitQualityTests(unittest.IsolatedAsyncioTestCase):
             _piece(1, "top", "top-1", type="shirt"),
             _piece(2, "bottom", "bottom-1", type="pants"),
         ]
-        with patch(
-            "services.outfit_generation_service.settings.ai_api_key", "test-key",
-        ), patch.object(
-            service, "_generate_outfits_with_ai", return_value=[],
-        ) as ai_call:
+        with patch.object(
+            service,
+            "_select_outfits_with_stylist",
+            new=AsyncMock(side_effect=RuntimeError("stylist down")),
+        ) as stylist:
             outfits = await service.generate_outfits(
                 items, "casual", "all", 1, exclude_file_ids={"top-1"},
             )
-        ai_call.assert_awaited()
-        self.assertEqual(ai_call.await_args.kwargs["exclude_file_ids"], {"top-1"})
+        stylist.assert_awaited()
         self.assertEqual(len(outfits), 1)
+        self.assertEqual(outfits[0].items["top"], ["top-1"])
         self.assertEqual(outfits[0].items["shoes"], [])
 
 

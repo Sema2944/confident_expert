@@ -706,6 +706,14 @@ async def _process_wardrobe_photo(
                     "formality": analysis.formality,
                     "gender_hint": analysis.gender_hint,
                     "photo_quality": analysis.photo_quality,
+                    "fit_volume": analysis.fit_volume,
+                    "length": analysis.length,
+                    "material": analysis.material,
+                    "lightness": analysis.lightness,
+                    "saturation": analysis.saturation,
+                    "color_temperature": analysis.color_temperature,
+                    "pattern_scale": analysis.pattern_scale,
+                    "formality_level": analysis.formality_level,
                 })
                 await message.answer(
                     f"Похоже, такая вещь уже есть: «{title}». Добавить ещё одну?",
@@ -722,18 +730,12 @@ async def _process_wardrobe_photo(
             category=category,
             telegram_file_id=file_id,
         )
+        from services.ai_analyze_service import analysis_to_metadata
+
         await update_item_metadata(
             user_id=message.from_user.id,
             item_id=item_id,
-            metadata={
-                "type": analysis.type or "unknown",
-                "primary_color": analysis.primary_color or "unknown",
-                "secondary_color": analysis.secondary_color or "unknown",
-                "pattern": analysis.pattern or "unknown",
-                "season": analysis.season or "unknown",
-                "formality": analysis.formality or "unknown",
-                "gender_hint": analysis.gender_hint or "unknown",
-            },
+            metadata=analysis_to_metadata(analysis),
         )
         if analysis.display_name:
             await update_display_name(
@@ -850,6 +852,8 @@ async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> No
     for field in (
         "type", "display_name", "primary_color", "secondary_color", "pattern",
         "season", "formality", "gender_hint", "photo_quality",
+        "fit_volume", "length", "material", "lightness", "saturation",
+        "color_temperature", "pattern_scale", "formality_level",
     ):
         setattr(analysis, field, pending.get(field))
     file_id = str(pending.get("file_id") or "")
@@ -859,18 +863,12 @@ async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> No
         category=category,
         telegram_file_id=file_id,
     )
+    from services.ai_analyze_service import analysis_to_metadata
+
     await update_item_metadata(
         user_id=callback.from_user.id,
         item_id=item_id,
-        metadata={
-            "type": analysis.type or "unknown",
-            "primary_color": analysis.primary_color or "unknown",
-            "secondary_color": analysis.secondary_color or "unknown",
-            "pattern": analysis.pattern or "unknown",
-            "season": analysis.season or "unknown",
-            "formality": analysis.formality or "unknown",
-            "gender_hint": analysis.gender_hint or "unknown",
-        },
+        metadata=analysis_to_metadata(analysis),
     )
     if analysis.display_name:
         await update_display_name(

@@ -20,6 +20,14 @@ class ItemAnalysis:
     formality: str | None = None
     gender_hint: str | None = None
     photo_quality: str | None = None
+    fit_volume: str | None = None
+    length: str | None = None
+    material: str | None = None
+    lightness: str | None = None
+    saturation: str | None = None
+    color_temperature: str | None = None
+    pattern_scale: str | None = None
+    formality_level: int | None = None
 
 
 class AIAnalyzeService:
@@ -28,6 +36,16 @@ class AIAnalyzeService:
     _FORMALITY_VALUES = {"sport", "casual", "smart", "office", "unknown"}
     _GENDER_VALUES = {"female", "male", "unisex", "unknown"}
     _PHOTO_QUALITY_VALUES = {"good", "poor", "unclear"}
+    _FIT_VALUES = {"fitted", "regular", "relaxed", "oversized", "unknown"}
+    _LENGTH_VALUES = {"cropped", "waist", "hip", "knee", "midi", "ankle", "floor", "unknown"}
+    _MATERIAL_VALUES = {
+        "cotton", "denim", "knit", "wool", "leather", "suede", "silk", "linen",
+        "satin", "synthetic", "unknown",
+    }
+    _LIGHTNESS_VALUES = {"light", "medium", "deep", "unknown"}
+    _SATURATION_VALUES = {"muted", "vivid", "unknown"}
+    _TEMPERATURE_VALUES = {"warm", "cool", "neutral", "unknown"}
+    _PATTERN_SCALE_VALUES = {"none", "small", "medium", "large", "unknown"}
 
     async def analyze(self, image_bytes: bytes) -> ItemAnalysis:
         if not settings.ai_api_key:
@@ -130,6 +148,14 @@ class AIAnalyzeService:
             formality=self._normalize_enum(payload.get("formality"), self._FORMALITY_VALUES),
             gender_hint=self._normalize_enum(payload.get("gender_hint"), self._GENDER_VALUES),
             photo_quality=self._normalize_enum(payload.get("photo_quality"), self._PHOTO_QUALITY_VALUES),
+            fit_volume=self._normalize_enum(payload.get("fit_volume"), self._FIT_VALUES),
+            length=self._normalize_enum(payload.get("length"), self._LENGTH_VALUES),
+            material=self._normalize_enum(payload.get("material"), self._MATERIAL_VALUES),
+            lightness=self._normalize_enum(payload.get("lightness"), self._LIGHTNESS_VALUES),
+            saturation=self._normalize_enum(payload.get("saturation"), self._SATURATION_VALUES),
+            color_temperature=self._normalize_enum(payload.get("color_temperature"), self._TEMPERATURE_VALUES),
+            pattern_scale=self._normalize_enum(payload.get("pattern_scale"), self._PATTERN_SCALE_VALUES),
+            formality_level=self._normalize_level(payload.get("formality_level")),
         )
 
     @staticmethod
@@ -147,6 +173,17 @@ class AIAnalyzeService:
         if not normalized:
             return "unknown"
         return normalized if normalized in allowed else "unknown"
+
+    @staticmethod
+    def _normalize_level(value: object) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if 1 <= value <= 5 else None
+        if isinstance(value, str) and value.strip().isdigit():
+            number = int(value.strip())
+            return number if 1 <= number <= 5 else None
+        return None
 
     @staticmethod
     def _unknown_analysis() -> ItemAnalysis:
@@ -192,6 +229,28 @@ _GENDER_HINT_RU = {
     "unisex": "унисекс",
     "unknown": "не определён",
 }
+
+
+def analysis_to_metadata(analysis: ItemAnalysis) -> dict:
+    """Поля карточки вещи. Новые атрибуты лежат в том же metadata_json."""
+    metadata = {
+        "type": analysis.type or "unknown",
+        "primary_color": analysis.primary_color or "unknown",
+        "secondary_color": analysis.secondary_color or "unknown",
+        "pattern": analysis.pattern or "unknown",
+        "season": analysis.season or "unknown",
+        "formality": analysis.formality or "unknown",
+        "gender_hint": analysis.gender_hint or "unknown",
+        "fit_volume": analysis.fit_volume or "unknown",
+        "length": analysis.length or "unknown",
+        "material": analysis.material or "unknown",
+        "lightness": analysis.lightness or "unknown",
+        "saturation": analysis.saturation or "unknown",
+        "color_temperature": analysis.color_temperature or "unknown",
+        "pattern_scale": analysis.pattern_scale or "unknown",
+        "formality_level": analysis.formality_level,
+    }
+    return metadata
 
 
 def build_russian_item_summary(category: str, analysis: ItemAnalysis) -> str:

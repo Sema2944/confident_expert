@@ -18,7 +18,15 @@ Return JSON in EXACT format:
   "season": "winter|demi|summer|all|unknown",
   "formality": "sport|casual|smart|office|unknown",
   "gender_hint": "female|male|unisex|unknown",
-  "photo_quality": "good|poor|unclear"
+  "photo_quality": "good|poor|unclear",
+  "fit_volume": "fitted|regular|relaxed|oversized|unknown",
+  "length": "cropped|waist|hip|knee|midi|ankle|floor|unknown",
+  "material": "cotton|denim|knit|wool|leather|suede|silk|linen|satin|synthetic|unknown",
+  "lightness": "light|medium|deep|unknown",
+  "saturation": "muted|vivid|unknown",
+  "color_temperature": "warm|cool|neutral|unknown",
+  "pattern_scale": "none|small|medium|large|unknown",
+  "formality_level": "1|2|3|4|5|null"
 }
 
 Rules:
@@ -30,3 +38,6 @@ Rules:
 - If the image is ambiguous, prefer "unknown" rather than inventing details.
 - If the item looks usable by any gender, set gender_hint to "unisex".
 - photo_quality: "good" = item is clearly visible, color and type are determinable; "poor" = photo is dark, blurry, item is crumpled, bad angle, or multiple items in frame; "unclear" = cannot determine if this is clothing at all, or the image is incomprehensible.
+- fit_volume is how much ease the garment has. length is where the hem ends. material is the main fabric. If unsure, use "unknown".
+- lightness, saturation and color_temperature describe the main color. formality_level is 1 athletic through 5 formal, or null if unsure.
+- pattern_scale is none for a solid item.
