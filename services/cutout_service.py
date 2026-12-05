@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import time
 from io import BytesIO
 
@@ -13,7 +14,18 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 _SESSION = None
-_SEM = asyncio.Semaphore(1)
+_SEM: asyncio.Semaphore | None = None
+_SEM_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _semaphore() -> asyncio.Semaphore:
+    """Один запуск за раз. Семафор привязан к текущему циклу событий."""
+    global _SEM, _SEM_LOOP
+    loop = asyncio.get_running_loop()
+    if _SEM is None or _SEM_LOOP is not loop:
+        _SEM = asyncio.Semaphore(1)
+        _SEM_LOOP = loop
+    return _SEM
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
 MIN_FREE_BYTES = 350 * 1024 * 1024
@@ -91,6 +103,66 @@ def _log_skipped(free: int, limit: int | None) -> None:
     )
 
 
+def min_free_bytes() -> int:
+    """Порог из CUTOUT_MIN_FREE_MB на момент вызова. 0 — проверку не делать."""
+    raw = os.environ.get("CUTOUT_MIN_FREE_MB")
+    if raw is None:
+        value: object = settings.cutout_min_free_mb
+    else:
+        value = str(raw).strip()
+    try:
+        mb = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("CUTOUT_MIN_FREE_MB is not a number, using 350")
+        return MIN_FREE_BYTES
+    if mb < 0:
+        logger.warning("CUTOUT_MIN_FREE_MB is negative, using 350")
+        return MIN_FREE_BYTES
+    return mb * 1024 * 1024
+
+
+def cutout_timeout_seconds() -> float:
+    """Таймаут процесса вырезки. Вне диапазона 1..60 остаётся 20 секунд."""
+    raw = os.environ.get("CUTOUT_TIMEOUT_SECONDS")
+    if raw is None:
+        value: object = settings.cutout_timeout_seconds
+    else:
+        value = str(raw).strip()
+    try:
+        seconds = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning("CUTOUT_TIMEOUT_SECONDS is not a number, using 20")
+        return 20
+    if seconds < 1 or seconds > 60:
+        logger.warning("CUTOUT_TIMEOUT_SECONDS=%s is outside 1..60, using 20", seconds)
+        return 20
+    return float(seconds)
+
+
+def worker_argv() -> list[str]:
+    return [sys.executable, "-m", "services.cutout_worker"]
+
+
+def _worker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["MALLOC_ARENA_MAX"] = "2"
+    env["OMP_NUM_THREADS"] = "2"
+    return env
+
+
+def _is_png(data: bytes) -> bool:
+    return data.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def _log_result(status: str, code: object, started: float) -> None:
+    logger.info(
+        "Cutout status=%s code=%s elapsed=%.2f",
+        status,
+        code,
+        time.perf_counter() - started,
+    )
+
+
 def _get_session():
     global _SESSION
     if _SESSION is not None:
@@ -98,6 +170,7 @@ def _get_session():
     import onnxruntime as ort
 
     options = ort.SessionOptions()
+    options.log_severity_level = 3
     options.enable_cpu_mem_arena = False
     options.enable_mem_pattern = False
     options.intra_op_num_threads = 2
@@ -152,45 +225,79 @@ def cutout_png(image_bytes: bytes) -> tuple[bytes | None, str]:
     return buffer.getvalue(), "ok"
 
 
-async def _release_when_done(task: asyncio.Task) -> None:
-    try:
-        await task
-    except Exception:
-        logger.exception("Cutout thread failed")
-    finally:
-        _SEM.release()
-
-
 async def remove_background(image_bytes: bytes) -> tuple[bytes | None, str]:
-    """Один запуск за раз. Нехватка памяти, таймаут и ошибка модели → None.
+    """Одна вырезка за раз, в отдельном процессе. Память проверяется уже под семафором.
 
-    По таймауту ответ возвращается, но семафор держится, пока поток вырезки не закончит.
-    Иначе следующий запуск стартует параллельно и удваивает память.
+    По таймауту процесс убивается и семафор освобождается сразу.
+    Нехватка памяти, таймаут и ошибка модели возвращают None и не роняют загрузку.
     """
-    free, limit = memory_snapshot()
-    if free is not None and free < MIN_FREE_BYTES:
-        _log_skipped(free, limit)
-        return None, "skipped_memory"
-    await _SEM.acquire()
-    task = asyncio.create_task(asyncio.to_thread(cutout_png, image_bytes))
+    sem = _semaphore()
+    await sem.acquire()
+    started = time.perf_counter()
+    proc: asyncio.subprocess.Process | None = None
     try:
-        png, status = await asyncio.wait_for(asyncio.shield(task), timeout=20)
-    except TimeoutError:
-        logger.info("Cutout timed out after 20s; the lock stays until the thread finishes")
-        asyncio.create_task(_release_when_done(task))
+        free, limit = memory_snapshot()
+        needed = min_free_bytes()
+        if needed > 0 and free is not None and free < needed:
+            _log_skipped(free, limit)
+            return None, "skipped_memory"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *worker_argv(),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=_worker_env(),
+            )
+        except Exception:
+            _log_result("failed", "spawn", started)
+            return None, "failed"
+        talk = asyncio.create_task(proc.communicate(image_bytes))
+        clock = asyncio.create_task(asyncio.sleep(cutout_timeout_seconds()))
+        try:
+            done, _pending = await asyncio.wait(
+                {talk, clock},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if talk not in done:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(talk, timeout=2)
+                except Exception:
+                    pass
+                _log_result("failed", "timeout", started)
+                return None, "failed"
+            stdout, _stderr = talk.result()
+        except Exception:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(talk, timeout=2)
+                except Exception:
+                    pass
+            _log_result("failed", "error", started)
+            return None, "failed"
+        finally:
+            if not clock.done():
+                clock.cancel()
+                try:
+                    await clock
+                except asyncio.CancelledError:
+                    pass
+        code = proc.returncode
+        if code == 0 and stdout and _is_png(stdout):
+            _log_result("ok", 0, started)
+            return stdout, "ok"
+        _log_result("failed", code, started)
         return None, "failed"
-    except Exception:
-        logger.exception("Cutout failed")
-        if task.done():
-            _SEM.release()
-        else:
-            asyncio.create_task(_release_when_done(task))
-        return None, "failed"
-    _SEM.release()
-    if not png:
-        logger.info("Cutout rejected, status=%s", status)
-        return None, status or "failed"
-    return png, "ok"
+    finally:
+        sem.release()
 
 
 async def ensure_cutout(user_id: int, item_id: int, image_bytes: bytes) -> str | None:

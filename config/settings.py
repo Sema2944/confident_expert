@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     # Вырезка фона при загрузке. false — бот работает как раньше, с исходным фото.
     cutout_enabled: bool = False
     cutout_model_path: str = "/opt/models/u2netp.onnx"
+    # Свободные МБ cgroup, ниже которых вырезка не стартует. 0 — не проверять.
+    cutout_min_free_mb: int = 350
+    # Сколько секунд ждать процесс вырезки. Допустимо 1..60.
+    cutout_timeout_seconds: int = 20
     stt_api_key: str | None = None
     fashion_trend_feeds: str | None = None
     max_items_per_user: int = 60

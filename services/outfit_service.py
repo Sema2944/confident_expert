@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from io import BytesIO
@@ -14,6 +15,16 @@ def settings_cutout_enabled() -> bool:
 
 
 _RETRY_AFTER_SECONDS = 30 * 60
+_BACKGROUND_CUTOUTS: set[asyncio.Task] = set()
+
+
+def _schedule_cutout(user_id: int, item_id: int, photo: bytes) -> None:
+    """Ставит вырезку в общую очередь и не ждёт её в запросе пользователя."""
+    from services.cutout_service import ensure_cutout
+
+    task = asyncio.create_task(ensure_cutout(user_id, item_id, photo))
+    _BACKGROUND_CUTOUTS.add(task)
+    task.add_done_callback(_BACKGROUND_CUTOUTS.discard)
 
 
 def _retry_due(retry_at: str) -> bool:
@@ -40,19 +51,24 @@ class OutfitImageService:
         wanted = [category for category in self._CATEGORY_ORDER if items_payload.get(category)]
         cutouts: dict[str, object] = {}
         originals: dict[str, object] = {}
+        labels: dict[str, str] = {}
         for category in wanted:
             file_id = next((value for value in items_payload.get(category, []) if value), None)
             if not file_id:
+                labels[category] = "none"
                 continue
             s3_info = (s3_items or {}).get(file_id)
             user_id = s3_info[0] if s3_info else None
             item_id = s3_info[1] if s3_info else None
             cutout_status = str(s3_info[2] or "") if s3_info and len(s3_info) > 2 else ""
             retry_at = str(s3_info[3] or "") if s3_info and len(s3_info) > 3 else ""
+            labels[category] = cutout_status or "none"
             cutout = await self._load_cutout(user_id, item_id, cutout_status, retry_at)
             if cutout is not None:
                 cutouts[category] = cutout
                 continue
+            if cutout_status == "ok":
+                labels[category] = "opaque"
             image = await self._download_image(
                 bot=bot, file_id=file_id,
                 user_id=user_id, item_id=item_id,
@@ -66,6 +82,17 @@ class OutfitImageService:
 
             composed = render_collage(cutouts, occasion=occasion, season=season)
         else:
+            missing = [
+                f"{category}:{labels.get(category, 'none')}"
+                for category in wanted
+                if category not in cutouts
+            ]
+            present = [category for category in wanted if category in cutouts]
+            logger.info(
+                "collage_fallback missing=[%s] with_cutout=[%s]",
+                ",".join(missing),
+                ",".join(present),
+            )
             merged = {}
             for category in wanted:
                 image = originals.get(category) or cutouts.get(category)
@@ -105,11 +132,7 @@ class OutfitImageService:
             if png is None and enabled and status != "ok":
                 photo = s3_service.get_photo(user_id, item_id) if s3_service.enabled else None
                 if photo:
-                    from services.cutout_service import ensure_cutout
-
-                    fresh = await ensure_cutout(user_id, item_id, photo)
-                    if fresh == "ok":
-                        png = s3_service.get_cutout(user_id, item_id)
+                    _schedule_cutout(user_id, item_id, photo)
             if not png:
                 return None
             image = Image.open(BytesIO(png))
