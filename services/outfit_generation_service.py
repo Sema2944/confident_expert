@@ -113,7 +113,7 @@ ADD_BOTTOM_MESSAGE = "Добавь низ"
 ADD_SHOES_MESSAGE = "Добавь обувь, чтобы образ был полным"
 
 
-def outfit_requirement_messages(items: list[dict]) -> tuple[list[str], str | None]:
+def outfit_requirement_messages(items: list[dict], occasion: str | None = None) -> tuple[list[str], str | None]:
     """Что мешает собрать образ и нужна ли обувь для полного комплекта.
 
     Первое значение — фразы, из-за которых образ собрать нельзя.
@@ -125,7 +125,18 @@ def outfit_requirement_messages(items: list[dict]) -> tuple[list[str], str | Non
         blockers.append(ADD_TOP_MESSAGE)
     if "bottom" not in categories and "onepiece" not in categories:
         blockers.append(ADD_BOTTOM_MESSAGE)
-    shoes_note = None if "shoes" in categories else ADD_SHOES_MESSAGE
+    shoes = [
+        item for item in items
+        if normalize_category(item.get("category") or "") == "shoes"
+    ]
+    if not shoes:
+        shoes_note = ADD_SHOES_MESSAGE
+    elif occasion in _OFFICE_OCCASIONS and all(_is_rough_office_shoe(item) for item in shoes):
+        from services.stylist_rules import OFFICE_SHOE_MESSAGE
+
+        shoes_note = OFFICE_SHOE_MESSAGE
+    else:
+        shoes_note = None
     return blockers, shoes_note
 
 
@@ -256,6 +267,14 @@ def _payload_is_valid(items_payload: dict, items: list[dict], occasion: str) -> 
     return True
 
 
+def _is_rough_office_shoe(item: dict) -> bool:
+    from services.stylist_rules import shoe_style
+
+    if not is_shoe_item(item) and normalize_category(item.get("category")) != "shoes":
+        return False
+    return shoe_style(item) in {"rough", "sport"}
+
+
 def _filter_items_for_context(
     items: list[dict],
     occasion: str,
@@ -268,6 +287,8 @@ def _filter_items_for_context(
 
     def _allowed_back(item: dict) -> bool:
         if occasion in _OFFICE_OCCASIONS and is_office_forbidden_bottom(item):
+            return False
+        if occasion in _OFFICE_OCCASIONS and _is_rough_office_shoe(item):
             return False
         return True
 
@@ -339,6 +360,7 @@ def _apply_recent_penalty(grouped: dict[str, list[dict]], recently_used: set[str
 
 
 _REPEAT_PENALTY = 7.0
+_REPEAT_PENALTY_MAIN = 15.0
 
 
 def _head(items: list[dict], limit: int) -> list[dict]:
@@ -438,45 +460,81 @@ class OutfitService:
             brief["formality_level"] = level
         return brief
 
-    def _non_base_ids(self, chosen: list[dict], base_item: dict | None) -> frozenset[str]:
-        base_ids = set()
-        base_files = set()
-        if base_item:
-            if base_item.get("id") is not None:
-                base_ids.add(base_item.get("id"))
-            base_file = self._preferred_file_id(base_item)
-            if base_file:
-                base_files.add(base_file)
-        keys: list[str] = []
+    def _same_item(self, item: dict, base_item: dict | None) -> bool:
+        if not base_item or not item:
+            return False
+        if item.get("id") is not None and item.get("id") == base_item.get("id"):
+            return True
+        base_file = self._preferred_file_id(base_item)
+        return bool(base_file) and self._preferred_file_id(item) == base_file
+
+    def _repeat_groups(
+        self,
+        chosen: list[dict],
+        base_item: dict | None,
+        *,
+        base_is_auto: bool,
+    ) -> tuple[list[str], list[str]]:
+        main: list[str] = []
+        minor: list[str] = []
         for item in chosen:
             if not item:
                 continue
-            if item.get("id") is not None and item.get("id") in base_ids:
+            if not base_is_auto and self._same_item(item, base_item):
                 continue
-            file_id = self._preferred_file_id(item)
-            if file_id and file_id in base_files:
+            token = self._preferred_file_id(item) or (
+                f"id:{item.get('id')}" if item.get("id") is not None else ""
+            )
+            if not token:
                 continue
-            token = file_id or (f"id:{item.get('id')}" if item.get("id") is not None else "")
-            if token:
-                keys.append(token)
-        return frozenset(keys)
+            category = effective_category(item) or ""
+            if category in {"top", "bottom", "onepiece", "outerwear", "dress"}:
+                main.append(token)
+            else:
+                minor.append(token)
+        return main, minor
 
-    def _diversify(self, rows: list[tuple], base_item: dict | None, limit: int) -> list[tuple]:
-        """Штраф за повтор вещей между образами. При равной оценке порядок вставки не решает."""
+    def _diversify(
+        self,
+        rows: list[tuple],
+        base_item: dict | None,
+        limit: int,
+        *,
+        base_is_auto: bool = False,
+    ) -> list[tuple]:
+        """Штраф за повтор. Автоматическая база тоже штрафуется. При равной оценке порядок вставки не решает."""
         pending = list(rows)
         selected: list[tuple] = []
-        used: set[str] = set()
+        used_main: set[str] = set()
+        used_minor: set[str] = set()
         while pending and len(selected) < limit:
+            pool = pending
+            if not selected and base_is_auto and base_item is not None:
+                best_score = max(float(row[0].score or -1) for row in pending)
+                preferred = [
+                    row for row in pending
+                    if float(row[0].score or -1) >= best_score - _REPEAT_PENALTY_MAIN
+                    and any(self._same_item(item, base_item) for item in row[2] if item)
+                ]
+                if preferred:
+                    pool = preferred
+
             def rank(row: tuple) -> tuple:
                 scored, _result, chosen, fresh = row
-                keys = self._non_base_ids(chosen, base_item)
-                overlap = len(keys & used)
-                adjusted = float(scored.score or -1) - _REPEAT_PENALTY * overlap
-                return (fresh, adjusted, -overlap, tuple(sorted(keys)))
+                main, minor = self._repeat_groups(chosen, base_item, base_is_auto=base_is_auto)
+                cost = (
+                    _REPEAT_PENALTY_MAIN * sum(1 for token in main if token in used_main)
+                    + _REPEAT_PENALTY * sum(1 for token in minor if token in used_minor)
+                )
+                adjusted = float(scored.score or -1) - cost
+                identity = tuple(sorted(main + minor))
+                return (fresh, adjusted, -cost, identity)
 
-            best = max(pending, key=rank)
+            best = max(pool, key=rank)
             selected.append(best)
-            used |= self._non_base_ids(best[2], base_item)
+            main, minor = self._repeat_groups(best[2], base_item, base_is_auto=base_is_auto)
+            used_main.update(main)
+            used_minor.update(minor)
             pending.remove(best)
         return selected
 
@@ -657,20 +715,22 @@ class OutfitService:
         recently_used: set[str] | None = None,
         exclude_file_ids: set[str] | None = None,
         limit: int = 6,
+        base_is_auto: bool = False,
     ) -> list[tuple]:
         """Перебор сочетаний вокруг базы. Hard reject отбрасывается. Сезон входит в score_outfit."""
         filtered = _filter_items_for_context(items, occasion, season)
-        if base_item is not None and base_item not in filtered:
+        if base_item is not None and base_item not in filtered and not base_is_auto:
             filtered.append(base_item)
         grouped: dict[str, list[dict]] = {}
         for item in filtered:
             category = effective_category(item)
             if category:
                 grouped.setdefault(category, []).append(item)
-        base_category = effective_category(base_item) if base_item else None
+        combo_item = None if base_is_auto else base_item
+        base_category = effective_category(combo_item) if combo_item else None
         by_core: dict[frozenset[str], tuple] = {}
         for top, bottom, dress, shoe, outerwear, accessory in _iter_slot_combos(
-            grouped, base_item, base_category,
+            grouped, combo_item, base_category,
         ):
             chosen = [item for item in (top, bottom, dress, shoe, outerwear, accessory) if item]
             if not _slots_are_valid(
@@ -736,7 +796,7 @@ class OutfitService:
             )
             fresh = 0 if _core_is_excluded(core, exclude_file_ids) else 1
             by_core[core] = (scored, result, chosen, fresh)
-        return self._diversify(list(by_core.values()), base_item, limit)
+        return self._diversify(list(by_core.values()), base_item, limit, base_is_auto=base_is_auto)
 
     async def _generate_outfits_local(
         self,
@@ -902,8 +962,9 @@ class OutfitService:
         season: str,
         count: int = 3,
         user_id: int | None = None,
+        base_is_auto: bool = False,
     ) -> list[OutfitResult]:
-        """Образы вокруг базовой вещи: оценка кодом, затем один вызов стилиста."""
+        """Образы вокруг базовой вещи. Автоматическая база не повторяется во всех трёх."""
         base_item = next((item for item in items if item.get("id") == base_item_id), None)
         if not base_item or is_shoe_item(base_item):
             return []
@@ -919,6 +980,7 @@ class OutfitService:
             liked_file_ids=liked,
             recently_used=recent,
             limit=max(count, llm_top_k()),
+            base_is_auto=base_is_auto,
         )
         pool = [row[1] for row in ranked]
         return await self._finalize_outfits(pool, occasion, season, count)

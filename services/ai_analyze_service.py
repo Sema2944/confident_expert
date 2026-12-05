@@ -28,6 +28,7 @@ class ItemAnalysis:
     color_temperature: str | None = None
     pattern_scale: str | None = None
     formality_level: int | None = None
+    shoe_style: str | None = None
 
 
 class AIAnalyzeService:
@@ -46,6 +47,7 @@ class AIAnalyzeService:
     _SATURATION_VALUES = {"muted", "vivid", "unknown"}
     _TEMPERATURE_VALUES = {"warm", "cool", "neutral", "unknown"}
     _PATTERN_SCALE_VALUES = {"none", "small", "medium", "large", "unknown"}
+    _SHOE_STYLE_VALUES = {"formal", "smart", "casual", "rough", "sport", "unknown"}
 
     async def analyze(self, image_bytes: bytes) -> ItemAnalysis:
         if not settings.ai_api_key:
@@ -156,6 +158,7 @@ class AIAnalyzeService:
             color_temperature=self._normalize_enum(payload.get("color_temperature"), self._TEMPERATURE_VALUES),
             pattern_scale=self._normalize_enum(payload.get("pattern_scale"), self._PATTERN_SCALE_VALUES),
             formality_level=self._normalize_level(payload.get("formality_level")),
+            shoe_style=self._normalize_enum(payload.get("shoe_style"), self._SHOE_STYLE_VALUES),
         )
 
     @staticmethod
@@ -249,6 +252,7 @@ def analysis_to_metadata(analysis: ItemAnalysis) -> dict:
         "color_temperature": analysis.color_temperature or "unknown",
         "pattern_scale": analysis.pattern_scale or "unknown",
         "formality_level": analysis.formality_level,
+        "shoe_style": analysis.shoe_style or "unknown",
     }
     return metadata
 

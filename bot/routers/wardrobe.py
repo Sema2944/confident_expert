@@ -169,6 +169,57 @@ class WardrobeRenamePending(Filter):
         return bool(data.get("rename_item_id"))
 
 
+async def _download_telegram_photo(bot, file_id: str) -> bytes:
+    if not bot or not file_id:
+        return b""
+    try:
+        telegram_file = await bot.get_file(file_id)
+        image_stream = BytesIO()
+        await bot.download(telegram_file, destination=image_stream)
+        return image_stream.getvalue()
+    except Exception:
+        logging.exception("Failed to download photo for cutout")
+        return b""
+
+
+async def _persist_item_photo(user_id: int, item_id: int, image_bytes: bytes) -> str | None:
+    """Сжатое фото в S3 и одна попытка вырезки. Ошибка не роняет загрузку."""
+    if not image_bytes:
+        return None
+    try:
+        from services.s3_storage_service import s3_service
+
+        compressed = image_bytes
+        try:
+            compressed = s3_service._compress_photo(image_bytes)
+        except Exception:
+            compressed = image_bytes
+        if s3_service.enabled:
+            photo_url = s3_service.upload_photo(user_id, item_id, compressed)
+            if photo_url:
+                await update_photo_url(user_id, item_id, photo_url)
+        from services.cutout_service import ensure_cutout
+
+        return await ensure_cutout(user_id, item_id, compressed)
+    except Exception:
+        logging.exception("S3 upload failed, continuing without S3")
+        return None
+
+
+async def _send_item_preview(target, *, user_id: int, item: dict, **kwargs):
+    from aiogram.types import BufferedInputFile
+
+    from services.item_preview import item_preview, store_preview_file_id
+
+    preview = await item_preview(item, user_id)
+    if not preview:
+        return None
+    sent = await safe_answer_photo(target, photo=preview, **kwargs)
+    if isinstance(preview, BufferedInputFile) and sent and getattr(sent, "photo", None):
+        await store_preview_file_id(user_id, int(item["id"]), sent.photo[-1].file_id)
+    return sent
+
+
 async def _safe_answer(callback: CallbackQuery, text: str = "", show_alert: bool = False) -> None:
     """Wrapper around callback.answer() that ignores errors from expired callbacks."""
     try:
@@ -180,17 +231,17 @@ async def _safe_answer(callback: CallbackQuery, text: str = "", show_alert: bool
         pass
 
 
-def _item_actions_keyboard(item_id: int) -> InlineKeyboardMarkup:
+def _item_actions_keyboard(item_id: int, *, cutout_ok: bool = False) -> InlineKeyboardMarkup:
+    tools = [InlineKeyboardButton(text="💰 Указать цену", callback_data=f"set_price:{item_id}")]
+    if not cutout_ok:
+        tools.insert(0, InlineKeyboardButton(text="✨ Улучшить фото", callback_data=f"item:enhance:{item_id}"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🗑 Удалить", callback_data=f"item:delete:{item_id}"),
                 InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"item:rename:{item_id}"),
             ],
-            [
-                InlineKeyboardButton(text="✨ Улучшить фото", callback_data=f"item:enhance:{item_id}"),
-                InlineKeyboardButton(text="💰 Указать цену", callback_data=f"set_price:{item_id}"),
-            ],
+            tools,
             [
                 InlineKeyboardButton(text="🔍 Найти похожее", callback_data=f"find_similar:{item_id}"),
             ],
@@ -714,6 +765,7 @@ async def _process_wardrobe_photo(
                     "color_temperature": analysis.color_temperature,
                     "pattern_scale": analysis.pattern_scale,
                     "formality_level": analysis.formality_level,
+                    "shoe_style": analysis.shoe_style,
                 })
                 await message.answer(
                     f"Похоже, такая вещь уже есть: «{title}». Добавить ещё одну?",
@@ -745,15 +797,7 @@ async def _process_wardrobe_photo(
             )
         await state.update_data(ai_saved_item_id=item_id)
 
-        # Upload compressed photo to S3 (non-blocking: errors don't break flow)
-        try:
-            from services.s3_storage_service import s3_service
-            if s3_service.enabled:
-                photo_url = s3_service.upload_photo(message.from_user.id, item_id, image_bytes)
-                if photo_url:
-                    await update_photo_url(message.from_user.id, item_id, photo_url)
-        except Exception:
-            logging.exception("S3 upload failed, continuing without S3")
+        cutout_status = await _persist_item_photo(message.from_user.id, item_id, image_bytes)
 
         summary = build_russian_item_summary(category=category, analysis=analysis)
         if category_notice:
@@ -778,6 +822,11 @@ async def _process_wardrobe_photo(
             display_type = f"{cat_emoji} {type_name}".strip()
 
             photo_img = Image.open(BytesIO(image_bytes))
+            if cutout_status == "ok":
+                from services.s3_storage_service import s3_service
+                png = s3_service.get_cutout(message.from_user.id, item_id)
+                if png:
+                    photo_img = Image.open(BytesIO(png))
             card_bytes = ItemCardService().render_card(
                 photo=photo_img,
                 item_type=display_type,
@@ -795,11 +844,12 @@ async def _process_wardrobe_photo(
             await message.answer(summary, reply_markup=confirm_ai_keyboard())
     else:
         if album:
-            await add_item(
+            album_item_id = await add_item(
                 user_id=message.from_user.id,
                 category=category,
                 telegram_file_id=file_id,
             )
+            await _persist_item_photo(message.from_user.id, album_item_id, image_bytes)
             await state.set_state(BotStates.upload_photos)
             return
         # AI не распознал — сразу каскад ручной классификации
@@ -853,7 +903,7 @@ async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> No
         "type", "display_name", "primary_color", "secondary_color", "pattern",
         "season", "formality", "gender_hint", "photo_quality",
         "fit_volume", "length", "material", "lightness", "saturation",
-        "color_temperature", "pattern_scale", "formality_level",
+        "color_temperature", "pattern_scale", "formality_level", "shoe_style",
     ):
         setattr(analysis, field, pending.get(field))
     file_id = str(pending.get("file_id") or "")
@@ -877,6 +927,8 @@ async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> No
             display_name=analysis.display_name,
         )
     await state.update_data(ai_saved_item_id=item_id, duplicate_confirmed=False)
+    image_bytes = await _download_telegram_photo(callback.message.bot, file_id)
+    await _persist_item_photo(callback.from_user.id, item_id, image_bytes)
     summary = build_russian_item_summary(category=category, analysis=analysis)
     notice = pending.get("category_notice")
     if notice:
@@ -1076,6 +1128,8 @@ async def manual_price_entered(message: Message, state: FSMContext) -> None:
         display_name=display_name,
         price=price,
     )
+    image_bytes = await _download_telegram_photo(message.bot, file_id)
+    await _persist_item_photo(message.from_user.id, item_id, image_bytes)
 
     cat_label = CATEGORY_LABELS_RU.get(category, category)
     lines = [
@@ -1195,6 +1249,7 @@ async def delete_wardrobe_item(callback: CallbackQuery, state: FSMContext) -> No
         from services.s3_storage_service import s3_service
         if s3_service.enabled:
             s3_service.delete_photo(callback.from_user.id, item_id)
+            s3_service.delete_cutout(callback.from_user.id, item_id)
     except Exception:
         logging.exception("S3 delete failed")
     items_left = await get_items(callback.from_user.id)
@@ -1484,14 +1539,14 @@ async def wardrobe_item_detail(callback: CallbackQuery) -> None:
         return
 
     caption = _build_item_caption(item)
-    preview_file_id = item.get("processed_file_id") or item.get("telegram_file_id")
-    if preview_file_id:
-        await safe_answer_photo(callback.message,
-            photo=str(preview_file_id),
-            caption=caption,
-            reply_markup=_item_detail_keyboard(item_id),
-        )
-    else:
+    sent = await _send_item_preview(
+        callback.message,
+        user_id=user_id,
+        item=item,
+        caption=caption,
+        reply_markup=_item_detail_keyboard(item_id),
+    )
+    if sent is None:
         await callback.message.answer(
             f"📸 Фото недоступно\n{caption}",
             reply_markup=_item_detail_keyboard(item_id),
@@ -1501,7 +1556,7 @@ async def wardrobe_item_detail(callback: CallbackQuery) -> None:
 # ── Task 13: фильтрация и сортировка гардероба ──────────────────
 
 
-async def _show_items_page(message: Message, items: list[dict], label: str, page: int = 0) -> None:
+async def _show_items_page(message: Message, items: list[dict], label: str, page: int = 0, user_id: int | None = None) -> None:
     """Показать страницу из 5 вещей (текстовые карточки)."""
     page_size = 5
     start = page * page_size
@@ -1511,20 +1566,16 @@ async def _show_items_page(message: Message, items: list[dict], label: str, page
     header = f"{label}: {total} вещ{'ь' if total == 1 else 'и' if 2 <= total <= 4 else 'ей'}"
     await message.answer(header)
 
+    owner_id = user_id if user_id is not None else message.from_user.id
     for item in page_items:
-        preview_file_id = item.get("processed_file_id") or item.get("telegram_file_id")
         caption = _build_item_caption(item)
         price = item.get("price") or 0
         if price:
             caption += f"\n💰 {_format_price(price)}"
-        if preview_file_id:
-            await safe_answer_photo(message,
-                photo=str(preview_file_id),
-                caption=caption,
-                reply_markup=_item_actions_keyboard(int(item["id"])),
-            )
-        else:
-            await message.answer(caption, reply_markup=_item_actions_keyboard(int(item["id"])))
+        keyboard = _item_actions_keyboard(int(item["id"]), cutout_ok=item.get("cutout_status") == "ok")
+        sent = await _send_item_preview(message, user_id=owner_id, item=item, caption=caption, reply_markup=keyboard)
+        if sent is None:
+            await message.answer(caption, reply_markup=keyboard)
 
     # Показать ещё
     if start + page_size < total:
@@ -1562,7 +1613,7 @@ async def wardrobe_filter(callback: CallbackQuery) -> None:
         await callback.message.answer(f"{label}: пусто")
         return
 
-    await _show_items_page(callback.message, filtered, label, page=0)
+    await _show_items_page(callback.message, filtered, label, page=0, user_id=callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("wsort:"))
@@ -1582,7 +1633,7 @@ async def wardrobe_sort(callback: CallbackQuery) -> None:
     else:
         label = "📋 Все вещи"
 
-    await _show_items_page(callback.message, items, label, page=0)
+    await _show_items_page(callback.message, items, label, page=0, user_id=callback.from_user.id)
 
 
 # ── /check — проверка совместимости двух вещей ──────────────────

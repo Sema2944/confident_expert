@@ -57,25 +57,33 @@ class ItemCardService:
         ZONE_X, ZONE_Y = 40, 40
 
         photo_rgba = photo.convert("RGBA")
+        alpha_min = photo_rgba.getchannel("A").getextrema()[0]
         fitted = ImageOps.contain(photo_rgba, (ZONE, ZONE), method=Image.Resampling.LANCZOS)
         pw, ph = fitted.size
         px = ZONE_X + (ZONE - pw) // 2
         py = ZONE_Y + (ZONE - ph) // 2
 
-        # Drop shadow
-        shadow = Image.new("RGBA", (self.CANVAS_W, self.CANVAS_H), (0, 0, 0, 0))
-        ImageDraw.Draw(shadow).rounded_rectangle(
-            [px + 4, py + 4, px + pw + 4, py + ph + 4],
-            radius=24,
-            fill=(0, 0, 0, 70),
-        )
-        shadow = shadow.filter(ImageFilter.GaussianBlur(10))
-        canvas = Image.alpha_composite(canvas, shadow)
-
-        # Rounded corners
-        mask = Image.new("L", (pw, ph), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw, ph], radius=24, fill=255)
-        canvas.paste(fitted.convert("RGB"), (px, py), mask)
+        if alpha_min < 250:
+            flat = Image.new("RGBA", (ZONE, ZONE), (245, 243, 240, 255))
+            canvas.paste(flat, (ZONE_X, ZONE_Y))
+            pad = 24
+            layer = Image.new("RGBA", (pw + pad * 2, ph + pad * 2), (0, 0, 0, 0))
+            shadow = Image.new("RGBA", (pw, ph), (0, 0, 0, 56))
+            layer.paste(shadow, (pad, pad), fitted.getchannel("A"))
+            canvas.alpha_composite(layer.filter(ImageFilter.GaussianBlur(16)), (px - pad + 8, py - pad + 16))
+            canvas.alpha_composite(fitted, (px, py))
+        else:
+            shadow = Image.new("RGBA", (self.CANVAS_W, self.CANVAS_H), (0, 0, 0, 0))
+            ImageDraw.Draw(shadow).rounded_rectangle(
+                [px + 4, py + 4, px + pw + 4, py + ph + 4],
+                radius=24,
+                fill=(0, 0, 0, 70),
+            )
+            shadow = shadow.filter(ImageFilter.GaussianBlur(10))
+            canvas = Image.alpha_composite(canvas, shadow)
+            mask = Image.new("L", (pw, ph), 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, pw, ph], radius=24, fill=255)
+            canvas.paste(fitted.convert("RGB"), (px, py), mask)
 
         # --- Text area ---
         card = canvas.convert("RGB")
@@ -147,22 +155,6 @@ class ItemCardService:
 
     @staticmethod
     def _load_font(size: int, bold: bool = False):
-        from PIL import ImageFont
+        from services.font_loader import load_font
 
-        bold_paths = (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "C:/Windows/Fonts/arialbd.ttf",
-        )
-        regular_paths = (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "C:/Windows/Fonts/arial.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        )
-        for path in (bold_paths + regular_paths if bold else regular_paths):
-            try:
-                return ImageFont.truetype(path, size)
-            except (OSError, IOError):
-                continue
-        return ImageFont.load_default()
+        return load_font(size, bold=bold)

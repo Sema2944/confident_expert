@@ -72,6 +72,47 @@ class S3StorageService:
             logger.exception("Failed to get photo from S3")
             return None
 
+    def _cutout_key(self, user_id: int, item_id: int) -> str:
+        return f"cutouts/{user_id}/{item_id}.png"
+
+    def upload_cutout(self, user_id: int, item_id: int, png_bytes: bytes) -> str | None:
+        if not self.enabled:
+            return None
+        try:
+            key = self._cutout_key(user_id, item_id)
+            self.client.put_object(
+                Bucket=settings.s3_bucket,
+                Key=key,
+                Body=png_bytes,
+                ContentType="image/png",
+            )
+            logger.info("Uploaded cutout to S3: %s (%d bytes)", key, len(png_bytes))
+            return f"{settings.s3_endpoint}/{settings.s3_bucket}/{key}"
+        except Exception:
+            logger.exception("Failed to upload cutout to S3")
+            return None
+
+    def get_cutout(self, user_id: int, item_id: int) -> bytes | None:
+        if not self.enabled:
+            return None
+        try:
+            key = self._cutout_key(user_id, item_id)
+            response = self.client.get_object(Bucket=settings.s3_bucket, Key=key)
+            return response["Body"].read()
+        except Exception:
+            logger.exception("Failed to get cutout from S3")
+            return None
+
+    def delete_cutout(self, user_id: int, item_id: int) -> bool:
+        if not self.enabled:
+            return False
+        try:
+            self.client.delete_object(Bucket=settings.s3_bucket, Key=self._cutout_key(user_id, item_id))
+            return True
+        except Exception:
+            logger.exception("Failed to delete cutout from S3")
+            return False
+
     def delete_photo(self, user_id: int, item_id: int) -> bool:
         if not self.enabled:
             return False

@@ -286,18 +286,14 @@ async def _send_morning_outfits(bot: Bot, current_hour: int | None = None) -> No
             claimed = True
 
             caption = f"☀️ Доброе утро! {weather_msg}\n\nВот твой образ на сегодня:"
-            s3_items: dict[str, tuple[int, int]] = {}
-            for item in items:
-                iid = item.get("id")
-                if iid and item.get("photo_url"):
-                    for fid_key in ("processed_file_id", "telegram_file_id"):
-                        fid = item.get(fid_key)
-                        if isinstance(fid, str) and fid:
-                            s3_items[fid] = (user_id, iid)
-                            break
+            from bot.routers.outfits import _s3_item_map
+
+            s3_items = _s3_item_map(items, user_id)
             collage = await image_svc.render_outfit_image(
                 bot=bot, items_payload=outfits[0].items,
                 s3_items=s3_items or None,
+                occasion="casual",
+                season=season,
             )
 
             if collage:

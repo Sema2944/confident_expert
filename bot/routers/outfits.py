@@ -101,6 +101,44 @@ def _collect_outfit_file_ids(items_payload: dict[str, list[str]]) -> list[str]:
     return file_ids
 
 
+def _s3_item_map(items: list[dict], user_id: int) -> dict[str, tuple[int, int]]:
+    mapped: dict[str, tuple[int, int]] = {}
+    for item in items:
+        item_id = item.get("id")
+        if not item_id:
+            continue
+        for key in ("processed_file_id", "telegram_file_id"):
+            file_id = item.get(key)
+            if isinstance(file_id, str) and file_id:
+                mapped[file_id] = (user_id, item_id)
+                break
+    return mapped
+
+
+async def _send_outfit_item_photos(message: Message, items: list[dict], items_payload: dict, user_id: int) -> None:
+    from aiogram.types import BufferedInputFile
+
+    from services.item_preview import item_preview, store_preview_file_id
+
+    lookup: dict[str, dict] = {}
+    for item in items:
+        for key in ("processed_file_id", "telegram_file_id"):
+            file_id = item.get(key)
+            if isinstance(file_id, str) and file_id:
+                lookup[file_id] = item
+    for file_id in _collect_outfit_file_ids(items_payload):
+        item = lookup.get(file_id)
+        if item is None:
+            await safe_answer_photo(message, photo=file_id)
+            continue
+        preview = await item_preview(item, user_id)
+        if not preview:
+            continue
+        sent = await safe_answer_photo(message, photo=preview)
+        if isinstance(preview, BufferedInputFile) and sent and getattr(sent, "photo", None):
+            await store_preview_file_id(user_id, int(item["id"]), sent.photo[-1].file_id)
+
+
 async def _remember_outfit(
     state: FSMContext,
     items_payload: dict[str, list[str]],
@@ -172,7 +210,7 @@ async def _generate_and_show_outfit(
     else:
         items = all_items
 
-    blockers, shoes_note = outfit_requirement_messages(items)
+    blockers, shoes_note = outfit_requirement_messages(items, occasion_code)
     if blockers:
         lines = blockers + ([shoes_note] if shoes_note else [])
         await message.answer("\n".join(lines), reply_markup=menu_keyboard())
@@ -202,16 +240,7 @@ async def _generate_and_show_outfit(
     )
 
     # Build file_id → (user_id, item_id) mapping for S3 authorized download
-    s3_items: dict[str, tuple[int, int]] = {}
-    tg_user_id = user_id
-    for item in items:
-        iid = item.get("id")
-        if iid and item.get("photo_url"):
-            for fid_key in ("processed_file_id", "telegram_file_id"):
-                fid = item.get(fid_key)
-                if isinstance(fid, str) and fid:
-                    s3_items[fid] = (tg_user_id, iid)
-                    break
+    s3_items = _s3_item_map(items, user_id)
 
     shown_count = 0
     for outfit in outfits:
@@ -222,6 +251,8 @@ async def _generate_and_show_outfit(
             bot=message.bot,
             items_payload=outfit.items,
             s3_items=s3_items or None,
+            occasion=occasion_code,
+            season=season,
         )
         if outfit_image:
             await safe_answer_photo(message,
@@ -234,8 +265,7 @@ async def _generate_and_show_outfit(
                 continue
 
             await message.answer("Не удалось собрать единую картинку, показываю реальные вещи по очереди:")
-            for file_id in outfit_file_ids:
-                await safe_answer_photo(message, photo=file_id)
+            await _send_outfit_item_photos(message, items, outfit.items, user_id)
 
         if no_outerwear_warning:
             await message.answer(
@@ -493,16 +523,7 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             return
 
         # Build file_id → (user_id, item_id) mapping for S3 authorized download
-        reroll_s3_items: dict[str, tuple[int, int]] = {}
-        reroll_user_id = callback.from_user.id
-        for item in items:
-            iid = item.get("id")
-            if iid and item.get("photo_url"):
-                for fid_key in ("processed_file_id", "telegram_file_id"):
-                    fid = item.get(fid_key)
-                    if isinstance(fid, str) and fid:
-                        reroll_s3_items[fid] = (reroll_user_id, iid)
-                        break
+        reroll_s3_items = _s3_item_map(items, callback.from_user.id)
 
         # Collect file_ids from previous outfit to exclude
         prev_file_ids: set[str] = set()
@@ -554,6 +575,8 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             bot=callback.message.bot,
             items_payload=new_outfit.items,
             s3_items=reroll_s3_items or None,
+            occasion=occasion_code,
+            season=season,
         )
 
         if outfit_image:
@@ -565,8 +588,7 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                 return
 
             await callback.message.answer("Не удалось собрать единую картинку, показываю реальные вещи по очереди:")
-            for file_id in outfit_file_ids:
-                await safe_answer_photo(callback.message, photo=file_id)
+            await _send_outfit_item_photos(callback.message, items, new_outfit.items, callback.from_user.id)
 
         reroll_details = _extract_items_details(items, new_outfit.items)
         await _remember_outfit(
@@ -720,20 +742,15 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             s3_items: dict[str, tuple[int, int]] = {}
             try:
                 items = await get_items(callback.from_user.id)
-                for item in items:
-                    iid = item.get("id")
-                    if iid and item.get("photo_url"):
-                        for fid_key in ("processed_file_id", "telegram_file_id"):
-                            fid = item.get(fid_key)
-                            if isinstance(fid, str) and fid:
-                                s3_items[fid] = (callback.from_user.id, iid)
-                                break
+                s3_items = _s3_item_map(items, callback.from_user.id)
             except Exception:
                 pass
             collage = await outfit_image_service.render_outfit_image(
                 bot=callback.message.bot,
                 items_payload=items_payload,
                 s3_items=s3_items or None,
+                occasion=data.get("last_occasion_code"),
+                season=data.get("last_season"),
             )
             if collage:
                 await safe_answer_photo(callback.message,
@@ -845,7 +862,9 @@ async def improve_outfit_before_mannequin(callback: CallbackQuery, state: FSMCon
     collage = await outfit_image_service.render_outfit_image(
         bot=callback.message.bot,
         items_payload=payload,
-        s3_items=None,
+        s3_items=_s3_item_map(wardrobe, callback.from_user.id) or None,
+        occasion=occasion,
+        season=season,
     )
     if collage:
         await safe_answer_photo(
@@ -981,6 +1000,7 @@ async def _generate_and_show_multi_outfits(
     items: list[dict],
     base_item: dict,
     user_id: int | None = None,
+    base_is_auto: bool = False,
 ) -> None:
     """Generate 3 outfits around base and display them."""
     # Trial gating. Из callback передают callback.from_user.id: message.from_user там — бот.
@@ -994,7 +1014,7 @@ async def _generate_and_show_multi_outfits(
         await state.set_state(BotStates.menu)
         return
 
-    blockers, shoes_note = outfit_requirement_messages(items)
+    blockers, shoes_note = outfit_requirement_messages(items, occasion)
     if blockers:
         lines = blockers + ([shoes_note] if shoes_note else [])
         await message.answer("\n".join(lines), reply_markup=menu_keyboard())
@@ -1010,6 +1030,7 @@ async def _generate_and_show_multi_outfits(
         season=season,
         count=3,
         user_id=user_id,
+        base_is_auto=base_is_auto,
     )
 
     if not outfits:
@@ -1020,16 +1041,7 @@ async def _generate_and_show_multi_outfits(
         await state.set_state(BotStates.menu)
         return
 
-    # Build file_id → (user_id, item_id) mapping for S3
-    s3_items: dict[str, tuple[int, int]] = {}
-    for item in items:
-        iid = item.get("id")
-        if iid and item.get("photo_url"):
-            for fid_key in ("processed_file_id", "telegram_file_id"):
-                fid = item.get(fid_key)
-                if isinstance(fid, str) and fid:
-                    s3_items[fid] = (user_id, iid)
-                    break
+    s3_items = _s3_item_map(items, user_id)
 
     # Show base item info
     base_cat_emoji = {"onepiece": "👔", "bottom": "👖", "top": "👕", "outerwear": "🧥"}.get(
@@ -1053,6 +1065,8 @@ async def _generate_and_show_multi_outfits(
             bot=message.bot,
             items_payload=outfit.items,
             s3_items=s3_items or None,
+            occasion=occasion,
+            season=season,
         )
         if outfit_image:
             await safe_answer_photo(message,
@@ -1061,8 +1075,7 @@ async def _generate_and_show_multi_outfits(
         else:
             outfit_file_ids = _collect_outfit_file_ids(outfit.items)
             if outfit_file_ids:
-                for file_id in outfit_file_ids:
-                    await safe_answer_photo(message, photo=file_id)
+                await _send_outfit_item_photos(message, items, outfit.items, user_id)
 
         if outfit.description:
             await message.answer(outfit.description)
@@ -1196,6 +1209,7 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
         items=filtered_items,
         base_item=base_item,
         user_id=user_id,
+        base_is_auto=True,
     )
 
 
