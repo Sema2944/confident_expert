@@ -788,6 +788,12 @@ def _build_item_payload(row: dict) -> dict[str, str | int | None]:
         "color_temperature": metadata.get("color_temperature", "unknown"),
         "pattern_scale": metadata.get("pattern_scale", "unknown"),
         "formality_level": metadata.get("formality_level"),
+        "shoe_style": metadata.get("shoe_style", "unknown"),
+        "cutout_status": metadata.get("cutout_status"),
+        "cutout_model": metadata.get("cutout_model"),
+        "cutout_v": metadata.get("cutout_v"),
+        "cutout_preview": metadata.get("cutout_preview"),
+        "cutout_retry_at": metadata.get("cutout_retry_at"),
     }
 
 

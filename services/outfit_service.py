@@ -1,9 +1,27 @@
 import logging
+import time
 from io import BytesIO
 
 from services.photo_template_service import PhotoTemplateService
 
 logger = logging.getLogger(__name__)
+
+
+def settings_cutout_enabled() -> bool:
+    from config.settings import settings
+
+    return bool(settings.cutout_enabled)
+
+
+_RETRY_AFTER_SECONDS = 30 * 60
+
+
+def _retry_due(retry_at: str) -> bool:
+    try:
+        stamp = float(retry_at)
+    except (TypeError, ValueError):
+        return True
+    return (time.time() - stamp) >= _RETRY_AFTER_SECONDS
 
 
 class OutfitImageService:
@@ -15,29 +33,94 @@ class OutfitImageService:
         items_payload: dict[str, list[str]],
         template_name: str = "outfit_story",
         s3_items: dict[str, tuple[int, int]] | None = None,
+        occasion: str | None = None,
+        season: str | None = None,
     ) -> bytes | None:
-        category_images: dict[str, object] = {}
-        for category in self._CATEGORY_ORDER:
-            file_ids = items_payload.get(category, [])
-            for file_id in file_ids:
-                s3_info = (s3_items or {}).get(file_id)
-                user_id = s3_info[0] if s3_info else None
-                item_id = s3_info[1] if s3_info else None
-                image = await self._download_image(
-                    bot=bot, file_id=file_id,
-                    user_id=user_id, item_id=item_id,
-                )
-                if image is not None:
-                    category_images[category] = image
-                    break
-
-        if not category_images:
+        """Байты PNG или None. Подпись вызова прежняя: без вырезок остаётся старый шаблон."""
+        wanted = [category for category in self._CATEGORY_ORDER if items_payload.get(category)]
+        cutouts: dict[str, object] = {}
+        originals: dict[str, object] = {}
+        for category in wanted:
+            file_id = next((value for value in items_payload.get(category, []) if value), None)
+            if not file_id:
+                continue
+            s3_info = (s3_items or {}).get(file_id)
+            user_id = s3_info[0] if s3_info else None
+            item_id = s3_info[1] if s3_info else None
+            cutout_status = str(s3_info[2] or "") if s3_info and len(s3_info) > 2 else ""
+            retry_at = str(s3_info[3] or "") if s3_info and len(s3_info) > 3 else ""
+            cutout = await self._load_cutout(user_id, item_id, cutout_status, retry_at)
+            if cutout is not None:
+                cutouts[category] = cutout
+                continue
+            image = await self._download_image(
+                bot=bot, file_id=file_id,
+                user_id=user_id, item_id=item_id,
+            )
+            if image is not None:
+                originals[category] = image
+        if not cutouts and not originals:
             return None
+        if wanted and all(category in cutouts for category in wanted):
+            from services.collage_service import render_collage
 
-        composed = self._compose_outfit(category_images, template_name=template_name)
+            composed = render_collage(cutouts, occasion=occasion, season=season)
+        else:
+            merged = {}
+            for category in wanted:
+                image = originals.get(category) or cutouts.get(category)
+                if image is None:
+                    continue
+                merged[category] = image.convert("RGB") if hasattr(image, "convert") else image
+            if not merged:
+                return None
+            composed = self._compose_outfit(merged, template_name=template_name)
         buffer = BytesIO()
         composed.save(buffer, format="PNG")
         return buffer.getvalue()
+
+    async def _load_cutout(
+        self,
+        user_id: int | None,
+        item_id: int | None,
+        cutout_status: str = "",
+        retry_at: str = "",
+    ):
+        if user_id is None or item_id is None:
+            return None
+        status = str(cutout_status or "")
+        enabled = settings_cutout_enabled()
+        if status != "ok" and not enabled:
+            return None
+        if status == "failed":
+            return None
+        if status == "skipped_memory" and not _retry_due(retry_at):
+            return None
+        from PIL import Image
+
+        try:
+            from services.s3_storage_service import s3_service
+
+            png = s3_service.get_cutout(user_id, item_id) if s3_service.enabled else None
+            if png is None and enabled and status != "ok":
+                photo = s3_service.get_photo(user_id, item_id) if s3_service.enabled else None
+                if photo:
+                    from services.cutout_service import ensure_cutout
+
+                    fresh = await ensure_cutout(user_id, item_id, photo)
+                    if fresh == "ok":
+                        png = s3_service.get_cutout(user_id, item_id)
+            if not png:
+                return None
+            image = Image.open(BytesIO(png))
+            image.load()
+            rgba = image.convert("RGBA")
+            if rgba.getchannel("A").getextrema()[0] == 255:
+                return None
+            return rgba
+        except Exception:
+            logger.debug("Cutout is unavailable for user=%s item=%s", user_id, item_id)
+            return None
 
     async def _download_image(
         self, bot, file_id: str,

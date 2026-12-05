@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     # Предохранитель манекена в тестовом режиме. 0 — без лимита.
     # N > 0 — после N успешных манекенов без подписки показываем клуб.
     free_mannequin_limit: int = 0
+    # Вырезка фона при загрузке. false — бот работает как раньше, с исходным фото.
+    cutout_enabled: bool = False
+    cutout_model_path: str = "/opt/models/u2netp.onnx"
     stt_api_key: str | None = None
     fashion_trend_feeds: str | None = None
     max_items_per_user: int = 60

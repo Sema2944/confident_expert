@@ -38,7 +38,10 @@ async def find_similar_item(callback: CallbackQuery) -> None:
         await callback.message.answer("Не нашла эту вещь. Обновите гардероб.")
         return
 
-    file_id = item.get("processed_file_id") or item.get("telegram_file_id")
+    from services.item_preview import item_preview
+
+    preview = await item_preview(item, callback.from_user.id)
+    file_id = preview if isinstance(preview, str) and preview else item.get("telegram_file_id")
     if not file_id:
         await callback.message.answer("Нет фото для поиска.")
         return

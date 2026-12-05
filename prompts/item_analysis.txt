@@ -26,7 +26,8 @@ Return JSON in EXACT format:
   "saturation": "muted|vivid|unknown",
   "color_temperature": "warm|cool|neutral|unknown",
   "pattern_scale": "none|small|medium|large|unknown",
-  "formality_level": "1|2|3|4|5|null"
+  "formality_level": "1|2|3|4|5|null",
+  "shoe_style": "formal|smart|casual|rough|sport|unknown"
 }
 
 Rules:
@@ -41,3 +42,4 @@ Rules:
 - fit_volume is how much ease the garment has. length is where the hem ends. material is the main fabric. If unsure, use "unknown".
 - lightness, saturation and color_temperature describe the main color. formality_level is 1 athletic through 5 formal, or null if unsure.
 - pattern_scale is none for a solid item.
+- shoe_style is only for shoes: formal or smart for heels, oxfords, loafers and ankle boots; rough for lace-up boots, hiking and snow boots; sport for sneakers. Use "unknown" for anything that is not shoes.

@@ -99,10 +99,22 @@ class ScoreOutfitTests(unittest.TestCase):
             season="all",
         )
         self.assertFalse(loafers.rejected)
-        self.assertFalse(sneakers.rejected)
-        self.assertGreater(loafers.score, sneakers.score)
-        self.assertGreater(loafers.components["formality_match"], sneakers.components["formality_match"])
-        self.assertGreater(loafers.components["color_palette"], sneakers.components["color_palette"])
+        self.assertTrue(sneakers.rejected)
+        self.assertIsNone(sneakers.score)
+        self.assertEqual(sneakers.reject_reason, "office_rough_shoes")
+        walk_loafers = score_outfit(
+            [shirt, trousers, _piece(3, "shoes", "loafers", type="loafers", primary_color="black", formality="office")],
+            occasion="walk",
+            season="all",
+        )
+        walk_sneakers = score_outfit(
+            [shirt, trousers, _piece(4, "shoes", "sneakers", type="sneakers", primary_color="purple", formality="sport")],
+            occasion="walk",
+            season="all",
+        )
+        self.assertFalse(walk_loafers.rejected)
+        self.assertFalse(walk_sneakers.rejected)
+        self.assertGreater(walk_loafers.score, walk_sneakers.score)
 
     def test_unrelated_accents_stay_under_the_show_threshold(self) -> None:
         items = [

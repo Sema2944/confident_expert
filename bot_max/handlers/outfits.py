@@ -171,6 +171,7 @@ async def _generate_outfit(bot, chat_id, user_id, context: MemoryContext):
         # Передаём None для s3_items, коллаж попробует скачать по URL
         collage_bytes = await img_svc.render_outfit_image(
             bot=None, items_payload=outfit.items, s3_items=None,
+            occasion=occasion, season=season,
         )
     except Exception:
         logger.debug("Collage generation failed for MAX")

@@ -67,7 +67,8 @@ _COLOR_FAMILIES = {
 }
 
 _SHOE_DOWN = ("sneaker", "sneakers", "trainer", "кроссовк")
-_SHOE_UP = ("loafer", "лофер", "heel", "туфл", "oxford", "boot", "ботин", "pump")
+_SHOE_UP = ("loafer", "лофер", "heel", "туфл", "oxford", "pump", "chelsea", "челси")
+_SPORT_KEYWORDS = ("sneaker", "trainer", "кроссовк", "кеды")
 _HEAVY_OUTER = ("пуховик", "down", "puffer", "парка", "parka", "wool", "шерст")
 _BIG_VOLUME = {"oversized", "relaxed"}
 _SMALL_VOLUME = {"fitted"}
@@ -78,8 +79,14 @@ _REJECT_TEXT = {
     "missing_bottom_and_dress": "В образе нет низа и нет платья.",
     "duplicate_slot": "В одном слоте две вещи.",
     "office_forbidden_bottom": "Для офиса не подходят леггинсы, джоггеры или шорты.",
+    "office_rough_shoes": "Для офиса не подходит грубая обувь или кроссовки.",
     "three_or_more_vivid_non_neutral_colors": "Слишком много разных ярких цветов.",
 }
+
+OFFICE_SHOE_MESSAGE = (
+    "Для офиса в гардеробе нет подходящей обуви (туфли, лоферы, ботильоны). "
+    "Добавь такую пару или выбери другой повод."
+)
 
 
 @dataclass
@@ -138,6 +145,53 @@ def _slot(item: dict) -> str | None:
     return category
 
 
+_PLAIN_BOOTS = ("ботинки", "ботинок", "boots", "boot")
+
+
+def _keyword_in(text: str, keywords) -> bool:
+    return any(token in text for token in (_fold(token) for token in keywords) if token)
+
+
+def shoe_style(item: dict) -> str | None:
+    """rough, sport, casual, smart или None, если это не обувь и стиль не задан."""
+    explicit = _fold(item.get("shoe_style")).replace(" ", "")
+    known = explicit in {"rough", "sport", "casual", "smart", "formal"}
+    if explicit in {"rough", "sport", "casual", "smart"}:
+        return explicit
+    if explicit == "formal":
+        return "smart"
+    if _slot(item) != "shoes":
+        return None
+    rules = load_rules().get("shoes") or {}
+    text = " ".join(
+        _fold(item.get(key))
+        for key in ("type", "display_name", "material")
+    )
+    if _keyword_in(text, rules.get("office_ok_markers") or []):
+        return "smart"
+    if any(token in text for token in _SPORT_KEYWORDS):
+        return "sport"
+    if _keyword_in(text, rules.get("rough_keywords") or []):
+        return "rough"
+    # Старые карточки без shoe_style от модели: просто «ботинки» — грубые для офиса.
+    if not known and any(token in text for token in _PLAIN_BOOTS):
+        return "rough"
+    return None
+
+
+def office_shoe_message(items: list[dict], occasion: str) -> str | None:
+    from services.outfit_generation_service import _OFFICE_OCCASIONS
+
+    if occasion not in _OFFICE_OCCASIONS:
+        return None
+    shoes = [item for item in items if _slot(item) == "shoes"]
+    if not shoes:
+        return None
+    if any(shoe_style(item) not in {"rough", "sport"} for item in shoes):
+        return None
+    return OFFICE_SHOE_MESSAGE
+
+
 def formality_level_of(item: dict) -> int | None:
     rules = load_rules()
     raw = item.get("formality_level")
@@ -154,6 +208,17 @@ def formality_level_of(item: dict) -> int | None:
         name = _fold(item.get("formality"))
         if name in legacy:
             level = int(legacy[name])
+    style = shoe_style(item)
+    if style == "sport":
+        return 1
+    if style == "rough":
+        return min(2, level or 2)
+    if style == "smart":
+        if level is None:
+            return 4
+        return max(1, min(5, level + 1))
+    if style == "casual":
+        return level or 2
     delta = _shoe_delta(item)
     if level is None:
         if delta < 0:
@@ -254,6 +319,10 @@ def score_outfit(
 
     if occasion in _OFFICE_OCCASIONS and any(is_office_forbidden_bottom(item) for item in present):
         return _reject("office_forbidden_bottom")
+    if occasion in _OFFICE_OCCASIONS and any(
+        _slot(item) == "shoes" and shoe_style(item) in {"rough", "sport"} for item in present
+    ):
+        return _reject("office_rough_shoes")
 
     families = [family for family in (_family_of(item) for item in present) if family]
     vivid = {family for family in families if _is_vivid(family, rules)}

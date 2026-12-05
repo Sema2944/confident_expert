@@ -118,6 +118,13 @@ async def on_photo(event: MessageCreated, context: MemoryContext):
             from bot.storage import update_photo_url
             real_url = s3_service.upload_photo(user_id, item_id, photo_bytes)
             await update_photo_url(user_id, item_id, real_url)
+            from services.cutout_service import ensure_cutout
+            compressed = photo_bytes
+            try:
+                compressed = s3_service._compress_photo(photo_bytes)
+            except Exception:
+                compressed = photo_bytes
+            await ensure_cutout(user_id, item_id, compressed)
         except Exception:
             pass
 

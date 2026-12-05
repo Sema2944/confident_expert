@@ -178,25 +178,9 @@ class PhotoTemplateService:
 
     @staticmethod
     def _load_font(size: int, bold: bool = False):
-        from PIL import ImageFont
+        from services.font_loader import load_font
 
-        bold_paths = (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "C:/Windows/Fonts/arialbd.ttf",
-        )
-        regular_paths = (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "C:/Windows/Fonts/arial.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        )
-        for path in (bold_paths + regular_paths if bold else regular_paths):
-            try:
-                return ImageFont.truetype(path, size)
-            except (OSError, IOError):
-                continue
-        return ImageFont.load_default()
+        return load_font(size, bold=bold)
 
     @staticmethod
     def _paste_contained(canvas, source, slot: PhotoSlot) -> None:

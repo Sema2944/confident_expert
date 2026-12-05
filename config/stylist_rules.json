@@ -111,6 +111,18 @@
     "max_spread": 1,
     "office_forbidden_bottoms": ["leggings", "joggers", "sweatpants", "shorts"]
   },
+  "shoes": {
+    "rough_keywords": [
+      "hiking", "trekking", "треккинг", "трекинг", "combat", "military", "военн",
+      "берц", "work boot", "рабоч", "timberland", "тимберленд", "ugg", "угги",
+      "валенк", "дутик", "snow", "кроссовк", "sneaker", "trainer", "кеды",
+      "шлёпан", "шлепан", "сланц", "lace up", "на шнуровке", "шнурован"
+    ],
+    "office_ok_markers": [
+      "каблук", "heel", "ботильон", "oxford", "оксфорд", "дерби", "derby",
+      "брог", "brogue", "туфл", "лофер", "loafer", "челси", "chelsea"
+    ]
+  },
   "season": {
     "winter_requires_outerwear_if_present": true,
     "summer_penalize_heavy_outerwear": true
@@ -128,6 +140,7 @@
       "missing_bottom_and_dress",
       "duplicate_slot",
       "office_forbidden_bottom",
+      "office_rough_shoes",
       "three_or_more_vivid_non_neutral_colors"
     ],
     "thresholds": {"show_if_score_gte": 60, "rerank_with_llm_top_k": 6}
