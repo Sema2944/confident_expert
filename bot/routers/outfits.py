@@ -101,8 +101,8 @@ def _collect_outfit_file_ids(items_payload: dict[str, list[str]]) -> list[str]:
     return file_ids
 
 
-def _s3_item_map(items: list[dict], user_id: int) -> dict[str, tuple[int, int]]:
-    mapped: dict[str, tuple[int, int]] = {}
+def _s3_item_map(items: list[dict], user_id: int) -> dict[str, tuple]:
+    mapped: dict[str, tuple] = {}
     for item in items:
         item_id = item.get("id")
         if not item_id:
@@ -110,7 +110,12 @@ def _s3_item_map(items: list[dict], user_id: int) -> dict[str, tuple[int, int]]:
         for key in ("processed_file_id", "telegram_file_id"):
             file_id = item.get(key)
             if isinstance(file_id, str) and file_id:
-                mapped[file_id] = (user_id, item_id)
+                mapped[file_id] = (
+                    user_id,
+                    item_id,
+                    str(item.get("cutout_status") or ""),
+                    str(item.get("cutout_retry_at") or ""),
+                )
                 break
     return mapped
 

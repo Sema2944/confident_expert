@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
 import os
 import sys
 import unittest
@@ -114,18 +116,22 @@ class CutoutServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(png)
         self.assertEqual(status, "failed")
 
-        async def _timeout(awaitable, timeout):
-            close = getattr(awaitable, "close", None)
-            if close:
-                close()
+        async def _finished(*_args, **_kwargs):
+            return None, "failed"
+
+        async def _timeout(_awaitable, _timeout):
             raise TimeoutError()
 
-        with patch("services.cutout_service.asyncio.wait_for", side_effect=_timeout):
+        with (
+            patch("services.cutout_service.asyncio.to_thread", _finished),
+            patch("services.cutout_service.asyncio.wait_for", side_effect=_timeout),
+        ):
             png, status = await remove_background(_jpeg())
+        await asyncio.sleep(0)
         self.assertIsNone(png)
         self.assertEqual(status, "failed")
 
-        with patch("services.cutout_service.memory_free_bytes", return_value=1024):
+        with patch("services.cutout_service.memory_snapshot", return_value=(1024, 512 * 1024 * 1024)):
             png, status = await remove_background(_jpeg())
         self.assertIsNone(png)
         self.assertEqual(status, "skipped_memory")
@@ -355,19 +361,20 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
 
         dry = io.StringIO()
         await run([], loader=AsyncMock(return_value=[dict(row) for row in rows]), processor=_ok, output=dry)
-        self.assertIn("candidates=3", dry.getvalue())
+        self.assertIn("total=3", dry.getvalue())
         self.assertIn("dry-run", dry.getvalue())
         self.assertEqual(calls, [])
         self.assertNotIn(secret, dry.getvalue())
 
         pending = [dict(row) for row in rows]
         applied = io.StringIO()
-        await run(
-            ["--apply", "--limit", "2", "--sleep", "0"],
-            loader=AsyncMock(return_value=pending),
-            processor=_ok,
-            output=applied,
-        )
+        with patch("config.settings.settings.cutout_enabled", True):
+            await run(
+                ["--apply", "--limit", "2", "--sleep", "0"],
+                loader=AsyncMock(return_value=pending),
+                processor=_ok,
+                output=applied,
+            )
         text = applied.getvalue()
         self.assertIn("item_id=1 status=ok", text)
         self.assertIn("item_id=2 status=ok", text)
@@ -376,13 +383,14 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [1, 2])
 
         again = io.StringIO()
-        await run(
-            ["--apply", "--sleep", "0"],
-            loader=AsyncMock(return_value=pending),
-            processor=_ok,
-            output=again,
-        )
-        self.assertIn("candidates=1", again.getvalue())
+        with patch("config.settings.settings.cutout_enabled", True):
+            await run(
+                ["--apply", "--sleep", "0"],
+                loader=AsyncMock(return_value=pending),
+                processor=_ok,
+                output=again,
+            )
+        self.assertIn("total=1", again.getvalue())
         self.assertIn("item_id=3 status=ok", again.getvalue())
         self.assertNotIn("item_id=1", again.getvalue())
         self.assertEqual(calls, [1, 2, 3])
@@ -398,16 +406,30 @@ class BackfillTests(unittest.IsolatedAsyncioTestCase):
             return "ok"
 
         broken = io.StringIO()
-        await run(
-            ["--apply", "--sleep", "0"],
-            loader=AsyncMock(return_value=failing),
-            processor=_boom,
-            output=broken,
-        )
+        with patch("config.settings.settings.cutout_enabled", True):
+            await run(
+                ["--apply", "--sleep", "0"],
+                loader=AsyncMock(return_value=failing),
+                processor=_boom,
+                output=broken,
+            )
         broken_text = broken.getvalue()
         self.assertIn("item_id=10 status=error", broken_text)
         self.assertIn("item_id=11 status=ok", broken_text)
         self.assertNotIn(secret, broken_text)
+
+        stopped = io.StringIO()
+        with patch("config.settings.settings.cutout_enabled", False):
+            code = await run(
+                ["--apply", "--sleep", "0"],
+                loader=AsyncMock(return_value=[dict(row) for row in rows]),
+                processor=_ok,
+                output=stopped,
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("включи CUTOUT_ENABLED=true", stopped.getvalue())
+        self.assertNotIn("status=failed", stopped.getvalue())
+        self.assertEqual(calls, [1, 2, 3])
 
 
 class StylistShoeAndDiversityTests(unittest.IsolatedAsyncioTestCase):
@@ -500,3 +522,165 @@ class StylistShoeAndDiversityTests(unittest.IsolatedAsyncioTestCase):
         hidden_text = [button.text for row in hidden.inline_keyboard for button in row]
         self.assertIn("✨ Улучшить фото", shown_text)
         self.assertNotIn("✨ Улучшить фото", hidden_text)
+
+    def test_plain_boots_and_lace_up_are_rough_for_office(self) -> None:
+        shirt = _piece(1, "top", "shirt", type="shirt", primary_color="white")
+        trousers = _piece(2, "bottom", "pants", type="trousers", primary_color="black")
+        rejected = [
+            _piece(3, "shoes", "a", type="boots", display_name="бежевые ботинки"),
+            _piece(4, "shoes", "b", type="ankle boots", display_name="ботинки"),
+            _piece(5, "shoes", "c", type="lace-up boots", display_name="boots"),
+        ]
+        allowed = [
+            _piece(6, "shoes", "d", type="Chelsea boots", display_name="ботинки"),
+            _piece(7, "shoes", "e", type="boots", display_name="чёрные ботинки на высоком каблуке"),
+            _piece(8, "shoes", "f", type="ботильоны", display_name="ботильоны на шнуровке"),
+        ]
+        self.assertEqual(shoe_style(rejected[2]), "rough")
+        for occasion in ("work_office", "interview"):
+            for shoes in rejected:
+                result = score_outfit([shirt, trousers, shoes], occasion=occasion, season="all")
+                self.assertTrue(result.rejected, shoes["type"])
+                self.assertEqual(result.reject_reason, "office_rough_shoes")
+            for shoes in allowed:
+                result = score_outfit([shirt, trousers, shoes], occasion=occasion, season="all")
+                self.assertFalse(result.rejected, shoes["display_name"])
+        walk = score_outfit([shirt, trousers, rejected[0]], occasion="walk", season="all")
+        self.assertFalse(walk.rejected)
+
+    async def test_old_beige_boots_are_not_in_office_outfits(self) -> None:
+        wardrobe = [
+            _piece(1, "top", "top-blue", type="turtleneck", display_name="синяя водолазка", primary_color="blue"),
+            _piece(2, "top", "top-white", type="shirt", display_name="белая рубашка", primary_color="white"),
+            _piece(3, "top", "top-gray", type="blouse", display_name="серая блузка", primary_color="gray"),
+            _piece(4, "bottom", "pants-grey", type="trousers", display_name="серые брюки", primary_color="gray"),
+            _piece(5, "bottom", "pants-black", type="trousers", display_name="чёрные брюки", primary_color="black"),
+            _piece(6, "shoes", "boots-plain", type="boots", display_name="бежевые ботинки", primary_color="beige", formality="casual"),
+            _piece(7, "shoes", "boots-heel", type="ботильоны на каблуке", display_name="ботильоны на каблуке", primary_color="black"),
+            _piece(8, "shoes", "loafers", type="loafers", display_name="лоферы", primary_color="black"),
+            _piece(9, "outerwear", "coat", type="coat", display_name="пальто", primary_color="navy", season="winter"),
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            outfits = await OutfitService().generate_outfits(
+                wardrobe, occasion="work_office", season="winter", count=3,
+            )
+        self.assertEqual(len(outfits), 3)
+        for outfit in outfits:
+            self.assertNotIn("boots-plain", outfit.items.get("shoes", []))
+
+
+class ReviewFixTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_flag_does_not_read_or_retry_cutout(self) -> None:
+        service = OutfitImageService()
+        getter = MagicMock()
+        ensure = AsyncMock()
+        with (
+            patch("services.outfit_service.settings_cutout_enabled", return_value=False),
+            patch("services.s3_storage_service.s3_service.get_cutout", getter),
+            patch("services.cutout_service.ensure_cutout", ensure),
+            patch.object(service, "_download_image", new=AsyncMock(return_value=None)),
+        ):
+            await service.render_outfit_image(
+                bot=object(),
+                items_payload={"top": ["top-1"]},
+                s3_items={"top-1": (1, 2, "")},
+            )
+            await service.render_outfit_image(
+                bot=object(),
+                items_payload={"top": ["top-1"]},
+                s3_items={"top-1": (1, 2, "failed")},
+            )
+        getter.assert_not_called()
+        ensure.assert_not_called()
+
+    async def test_failed_cutout_is_not_retried_when_enabled(self) -> None:
+        service = OutfitImageService()
+        getter = MagicMock()
+        ensure = AsyncMock()
+        with (
+            patch("services.outfit_service.settings_cutout_enabled", return_value=True),
+            patch("services.s3_storage_service.s3_service.get_cutout", getter),
+            patch("services.cutout_service.ensure_cutout", ensure),
+            patch.object(service, "_download_image", new=AsyncMock(return_value=None)),
+        ):
+            await service.render_outfit_image(
+                bot=object(),
+                items_payload={"top": ["top-1"]},
+                s3_items={"top-1": (1, 2, "failed", "1")},
+            )
+        getter.assert_not_called()
+        ensure.assert_not_called()
+
+    def test_missing_cutout_key_is_not_an_error(self) -> None:
+        from services.s3_storage_service import S3StorageService
+
+        class _Missing(Exception):
+            def __init__(self) -> None:
+                super().__init__("missing")
+                self.response = {
+                    "Error": {"Code": "NoSuchKey"},
+                    "ResponseMetadata": {"HTTPStatusCode": 404},
+                }
+
+        service = S3StorageService()
+        client = MagicMock()
+        client.get_object.side_effect = _Missing()
+        with (
+            patch.object(S3StorageService, "enabled", new=True),
+            patch.object(S3StorageService, "client", new=client),
+            patch("services.s3_storage_service.settings.s3_bucket", "bucket"),
+            self.assertLogs("services.s3_storage_service", level="DEBUG") as captured,
+        ):
+            self.assertIsNone(service.get_cutout(1, 2))
+        self.assertFalse(any(record.levelno >= logging.ERROR for record in captured.records))
+
+    async def test_side_paths_do_not_download_or_upload_when_disabled(self) -> None:
+        from bot.routers.wardrobe import _persist_item_photo, _save_photo_for_cutout
+        from services.s3_storage_service import S3StorageService, s3_service
+
+        bot = AsyncMock()
+        with (
+            patch("config.settings.settings.cutout_enabled", False),
+            patch.object(s3_service, "upload_photo") as upload,
+        ):
+            await _save_photo_for_cutout(1, 2, b"album-bytes")
+            await _save_photo_for_cutout(1, 2, bot=bot, file_id="file-1")
+        bot.get_file.assert_not_called()
+        upload.assert_not_called()
+
+        seen: dict = {}
+
+        def _upload(_user_id, _item_id, data, compress=True):
+            seen["compress"] = compress
+            seen["data"] = data
+            return "http://s3/photo"
+
+        with (
+            patch.object(S3StorageService, "enabled", new=True),
+            patch.object(s3_service, "_compress_photo", return_value=b"jpeg-once"),
+            patch.object(s3_service, "upload_photo", side_effect=_upload),
+            patch("bot.routers.wardrobe.update_photo_url", new=AsyncMock()),
+            patch("services.cutout_service.ensure_cutout", new=AsyncMock(return_value="ok")),
+        ):
+            await _persist_item_photo(1, 2, b"raw")
+        self.assertEqual(seen["data"], b"jpeg-once")
+        self.assertFalse(seen["compress"])
+
+    async def test_enhance_refuses_when_cutout_exists(self) -> None:
+        from bot.routers.wardrobe import enhance_wardrobe_item
+
+        callback = AsyncMock()
+        callback.data = "item:enhance:3"
+        callback.from_user.id = 9
+        callback.message.bot.get_file = AsyncMock()
+        with (
+            patch(
+                "bot.routers.wardrobe.get_items",
+                new=AsyncMock(return_value=[{"id": 3, "cutout_status": "ok", "telegram_file_id": "tg"}]),
+            ),
+            patch("bot.routers.wardrobe.update_processed_file_id", new=AsyncMock()) as update,
+        ):
+            await enhance_wardrobe_item(callback)
+        update.assert_not_called()
+        callback.message.bot.get_file.assert_not_called()
+        self.assertIn("уже улучшено вырезкой", callback.message.answer.await_args.args[0])

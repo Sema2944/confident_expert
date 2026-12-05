@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from io import BytesIO
 
 from config.settings import settings
@@ -15,31 +16,79 @@ _SESSION = None
 _SEM = asyncio.Semaphore(1)
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
-_MIN_FREE_BYTES = 350 * 1024 * 1024
+MIN_FREE_BYTES = 350 * 1024 * 1024
+_MIN_FREE_BYTES = MIN_FREE_BYTES
 _CGROUP_PAIRS = (
-    ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-    ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory.stat",
+    ),
+    (
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        "/sys/fs/cgroup/memory/memory.stat",
+    ),
 )
 
 
-def memory_free_bytes() -> int | None:
-    """Свободная память контейнера. None — файлов cgroup нет, защиту не применяем."""
-    for limit_path, current_path in _CGROUP_PAIRS:
+def _inactive_file(stat_path: str) -> int:
+    """Страничный кэш, который docker stats вычитает из memory.current."""
+    if not os.path.isfile(stat_path):
+        return 0
+    inactive = 0
+    total_inactive = None
+    try:
+        for line in open(stat_path, encoding="utf-8"):
+            parts = line.split()
+            if len(parts) != 2:
+                continue
+            key, value = parts
+            if key == "inactive_file":
+                inactive = int(value)
+            elif key == "total_inactive_file":
+                total_inactive = int(value)
+    except (OSError, ValueError):
+        return 0
+    return inactive if total_inactive is None else total_inactive
+
+
+def memory_snapshot() -> tuple[int | None, int | None]:
+    """Свободная память и лимит cgroup. (None, None) — файлов нет, защиту не применяем.
+
+    Для cgroup v2 из занятого вычитается inactive_file, как в docker stats.
+    """
+    for limit_path, current_path, stat_path in _CGROUP_PAIRS:
         if not (os.path.isfile(limit_path) and os.path.isfile(current_path)):
             continue
         try:
             limit_text = open(limit_path, encoding="utf-8").read().strip()
             current_text = open(current_path, encoding="utf-8").read().strip()
             if limit_text == "max":
-                return None
+                return None, None
             limit = int(limit_text)
             current = int(current_text)
         except (OSError, ValueError):
             continue
         if limit <= 0 or limit > 1 << 60:
-            return None
-        return max(0, limit - current)
-    return None
+            return None, None
+        current = max(0, current - _inactive_file(stat_path))
+        return max(0, limit - current), limit
+    return None, None
+
+
+def memory_free_bytes() -> int | None:
+    """Свободная память контейнера. None — файлов cgroup нет, защиту не применяем."""
+    free, _limit = memory_snapshot()
+    return free
+
+
+def _log_skipped(free: int, limit: int | None) -> None:
+    logger.info(
+        "Cutout skipped_memory free_mb=%.1f limit_mb=%.1f",
+        free / (1024 * 1024),
+        (limit or 0) / (1024 * 1024),
+    )
 
 
 def _get_session():
@@ -103,18 +152,41 @@ def cutout_png(image_bytes: bytes) -> tuple[bytes | None, str]:
     return buffer.getvalue(), "ok"
 
 
+async def _release_when_done(task: asyncio.Task) -> None:
+    try:
+        await task
+    except Exception:
+        logger.exception("Cutout thread failed")
+    finally:
+        _SEM.release()
+
+
 async def remove_background(image_bytes: bytes) -> tuple[bytes | None, str]:
-    """Один запуск за раз. Нехватка памяти, таймаут и ошибка модели → None."""
-    free = memory_free_bytes()
-    if free is not None and free < _MIN_FREE_BYTES:
-        logger.info("Cutout skipped, free memory %s bytes", free)
+    """Один запуск за раз. Нехватка памяти, таймаут и ошибка модели → None.
+
+    По таймауту ответ возвращается, но семафор держится, пока поток вырезки не закончит.
+    Иначе следующий запуск стартует параллельно и удваивает память.
+    """
+    free, limit = memory_snapshot()
+    if free is not None and free < MIN_FREE_BYTES:
+        _log_skipped(free, limit)
         return None, "skipped_memory"
-    async with _SEM:
-        try:
-            png, status = await asyncio.wait_for(asyncio.to_thread(cutout_png, image_bytes), timeout=20)
-        except Exception:
-            logger.exception("Cutout failed")
-            return None, "failed"
+    await _SEM.acquire()
+    task = asyncio.create_task(asyncio.to_thread(cutout_png, image_bytes))
+    try:
+        png, status = await asyncio.wait_for(asyncio.shield(task), timeout=20)
+    except TimeoutError:
+        logger.info("Cutout timed out after 20s; the lock stays until the thread finishes")
+        asyncio.create_task(_release_when_done(task))
+        return None, "failed"
+    except Exception:
+        logger.exception("Cutout failed")
+        if task.done():
+            _SEM.release()
+        else:
+            asyncio.create_task(_release_when_done(task))
+        return None, "failed"
+    _SEM.release()
     if not png:
         logger.info("Cutout rejected, status=%s", status)
         return None, status or "failed"
@@ -141,6 +213,7 @@ async def ensure_cutout(user_id: int, item_id: int, image_bytes: bytes) -> str |
         "cutout_status": status if status in {"ok", "failed", "skipped_memory"} else "failed",
         "cutout_model": "u2netp",
         "cutout_v": "1",
+        "cutout_retry_at": str(int(time.time())),
     }
     try:
         await update_item_metadata(user_id, item_id, metadata)

@@ -36,11 +36,12 @@ U²-Net (Xuebin Qin et al.) распространяется под Apache-2.0:
 https://github.com/xuebinqin/U-2-Net
 
 Файл `u2netp.onnx` — облегчённый вариант той же архитектуры из релиза rembg v0.0.0.
-В образ попадает только он, около 4.6 МБ весов. Слой onnxruntime увеличивает образ примерно на 50 МБ.
+В образ попадает только он, около 4.6 МБ весов.
+Размер onnxruntime и numpy зависит от сборки. На локальном Python 3.13 пакет onnxruntime 1.32 занимает 52 МБ, numpy 30 МБ и numpy.libs 20 МБ. Чистый venv на `python:3.12-slim` здесь не собирался, поэтому в requirements версии оставлены диапазонами.
 Не используются rembg, u2net, isnet, BiRefNet, segformer и платные API вырезки.
 
 ## Шрифты коллажа
 
 `assets/fonts/DejaVuSerif.ttf` и `DejaVuSerif-Bold.ttf` — DejaVu fonts 2.37.
-Основа Bitstream Vera, изменения DejaVu. Лицензия в комплекте шрифтов (Bitstream Vera + DejaVu changes).
+Основа Bitstream Vera, изменения DejaVu. Текст лицензии лежит рядом: `assets/fonts/LICENSE`.
 Образ `python:3.12-slim` системного DejaVu не содержит, поэтому файлы лежат в репозитории.

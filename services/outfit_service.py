@@ -1,4 +1,5 @@
 import logging
+import time
 from io import BytesIO
 
 from services.photo_template_service import PhotoTemplateService
@@ -10,6 +11,17 @@ def settings_cutout_enabled() -> bool:
     from config.settings import settings
 
     return bool(settings.cutout_enabled)
+
+
+_RETRY_AFTER_SECONDS = 30 * 60
+
+
+def _retry_due(retry_at: str) -> bool:
+    try:
+        stamp = float(retry_at)
+    except (TypeError, ValueError):
+        return True
+    return (time.time() - stamp) >= _RETRY_AFTER_SECONDS
 
 
 class OutfitImageService:
@@ -35,7 +47,9 @@ class OutfitImageService:
             s3_info = (s3_items or {}).get(file_id)
             user_id = s3_info[0] if s3_info else None
             item_id = s3_info[1] if s3_info else None
-            cutout = await self._load_cutout(user_id, item_id)
+            cutout_status = str(s3_info[2] or "") if s3_info and len(s3_info) > 2 else ""
+            retry_at = str(s3_info[3] or "") if s3_info and len(s3_info) > 3 else ""
+            cutout = await self._load_cutout(user_id, item_id, cutout_status, retry_at)
             if cutout is not None:
                 cutouts[category] = cutout
                 continue
@@ -65,8 +79,22 @@ class OutfitImageService:
         composed.save(buffer, format="PNG")
         return buffer.getvalue()
 
-    async def _load_cutout(self, user_id: int | None, item_id: int | None):
+    async def _load_cutout(
+        self,
+        user_id: int | None,
+        item_id: int | None,
+        cutout_status: str = "",
+        retry_at: str = "",
+    ):
         if user_id is None or item_id is None:
+            return None
+        status = str(cutout_status or "")
+        enabled = settings_cutout_enabled()
+        if status != "ok" and not enabled:
+            return None
+        if status == "failed":
+            return None
+        if status == "skipped_memory" and not _retry_due(retry_at):
             return None
         from PIL import Image
 
@@ -74,13 +102,13 @@ class OutfitImageService:
             from services.s3_storage_service import s3_service
 
             png = s3_service.get_cutout(user_id, item_id) if s3_service.enabled else None
-            if png is None and settings_cutout_enabled():
+            if png is None and enabled and status != "ok":
                 photo = s3_service.get_photo(user_id, item_id) if s3_service.enabled else None
                 if photo:
                     from services.cutout_service import ensure_cutout
 
-                    status = await ensure_cutout(user_id, item_id, photo)
-                    if status == "ok":
+                    fresh = await ensure_cutout(user_id, item_id, photo)
+                    if fresh == "ok":
                         png = s3_service.get_cutout(user_id, item_id)
             if not png:
                 return None

@@ -190,12 +190,16 @@ async def _persist_item_photo(user_id: int, item_id: int, image_bytes: bytes) ->
         from services.s3_storage_service import s3_service
 
         compressed = image_bytes
+        already_compressed = False
         try:
             compressed = s3_service._compress_photo(image_bytes)
+            already_compressed = compressed is not image_bytes
         except Exception:
             compressed = image_bytes
         if s3_service.enabled:
-            photo_url = s3_service.upload_photo(user_id, item_id, compressed)
+            photo_url = s3_service.upload_photo(
+                user_id, item_id, compressed, compress=not already_compressed,
+            )
             if photo_url:
                 await update_photo_url(user_id, item_id, photo_url)
         from services.cutout_service import ensure_cutout
@@ -204,6 +208,24 @@ async def _persist_item_photo(user_id: int, item_id: int, image_bytes: bytes) ->
     except Exception:
         logging.exception("S3 upload failed, continuing without S3")
         return None
+
+
+async def _save_photo_for_cutout(
+    user_id: int,
+    item_id: int,
+    image_bytes: bytes = b"",
+    *,
+    bot=None,
+    file_id: str = "",
+) -> str | None:
+    """Фото в S3 и вырезка только при включённом флаге. Иначе эти пути ничего не качают."""
+    from config.settings import settings
+
+    if not settings.cutout_enabled:
+        return None
+    if not image_bytes and bot and file_id:
+        image_bytes = await _download_telegram_photo(bot, file_id)
+    return await _persist_item_photo(user_id, item_id, image_bytes)
 
 
 async def _send_item_preview(target, *, user_id: int, item: dict, **kwargs):
@@ -849,7 +871,7 @@ async def _process_wardrobe_photo(
                 category=category,
                 telegram_file_id=file_id,
             )
-            await _persist_item_photo(message.from_user.id, album_item_id, image_bytes)
+            await _save_photo_for_cutout(message.from_user.id, album_item_id, image_bytes)
             await state.set_state(BotStates.upload_photos)
             return
         # AI не распознал — сразу каскад ручной классификации
@@ -927,8 +949,9 @@ async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> No
             display_name=analysis.display_name,
         )
     await state.update_data(ai_saved_item_id=item_id, duplicate_confirmed=False)
-    image_bytes = await _download_telegram_photo(callback.message.bot, file_id)
-    await _persist_item_photo(callback.from_user.id, item_id, image_bytes)
+    await _save_photo_for_cutout(
+        callback.from_user.id, item_id, bot=callback.message.bot, file_id=file_id,
+    )
     summary = build_russian_item_summary(category=category, analysis=analysis)
     notice = pending.get("category_notice")
     if notice:
@@ -1128,8 +1151,7 @@ async def manual_price_entered(message: Message, state: FSMContext) -> None:
         display_name=display_name,
         price=price,
     )
-    image_bytes = await _download_telegram_photo(message.bot, file_id)
-    await _persist_item_photo(message.from_user.id, item_id, image_bytes)
+    await _save_photo_for_cutout(message.from_user.id, item_id, bot=message.bot, file_id=file_id)
 
     cat_label = CATEGORY_LABELS_RU.get(category, category)
     lines = [
@@ -1283,7 +1305,7 @@ async def request_rename_wardrobe_item(callback: CallbackQuery, state: FSMContex
 
 @router.callback_query(F.data.startswith("item:enhance:"))
 async def enhance_wardrobe_item(callback: CallbackQuery) -> None:
-    await _safe_answer(callback, "Обрабатываю фото…")
+    await _safe_answer(callback)
     if not callback.data or not callback.message:
         return
 
@@ -1292,6 +1314,9 @@ async def enhance_wardrobe_item(callback: CallbackQuery) -> None:
     item = next((entry for entry in items if entry["id"] == item_id), None)
     if not item:
         await callback.message.answer("Не нашла эту вещь. Обновите гардероб и попробуйте снова.")
+        return
+    if str(item.get("cutout_status") or "") == "ok":
+        await callback.message.answer("Для этой вещи фото уже улучшено вырезкой")
         return
 
     try:

@@ -8,6 +8,15 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 
+def _is_missing_key(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return False
+    code = str((response.get("Error") or {}).get("Code") or "")
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return code in {"NoSuchKey", "404", "NotFound"} or status == 404
+
+
 class S3StorageService:
     def __init__(self):
         self._client = None
@@ -40,12 +49,15 @@ class S3StorageService:
         img.save(buf, format="JPEG", quality=85, optimize=True)
         return buf.getvalue()
 
-    def upload_photo(self, user_id: int, item_id: int, photo_bytes: bytes) -> str | None:
-        """Сжимает и загружает фото. Возвращает URL или None."""
+    def upload_photo(self, user_id: int, item_id: int, photo_bytes: bytes, *, compress: bool = True) -> str | None:
+        """Сжимает и загружает фото. Возвращает URL или None.
+
+        compress=False — байты уже JPEG нужного размера, второй раз не сжимать.
+        """
         if not self.enabled:
             return None
         try:
-            compressed = self._compress_photo(photo_bytes)
+            compressed = self._compress_photo(photo_bytes) if compress else photo_bytes
             key = self._key(user_id, item_id)
             self.client.put_object(
                 Bucket=settings.s3_bucket,
@@ -99,7 +111,10 @@ class S3StorageService:
             key = self._cutout_key(user_id, item_id)
             response = self.client.get_object(Bucket=settings.s3_bucket, Key=key)
             return response["Body"].read()
-        except Exception:
+        except Exception as exc:
+            if _is_missing_key(exc):
+                logger.debug("Cutout is absent: %s", key)
+                return None
             logger.exception("Failed to get cutout from S3")
             return None
 

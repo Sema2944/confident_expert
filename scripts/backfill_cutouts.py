@@ -13,8 +13,6 @@ from io import BytesIO
 
 logger = logging.getLogger("backfill_cutouts")
 
-_MIN_FREE_BYTES = 350 * 1024 * 1024
-
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backfill wardrobe cutouts. Dry-run unless --apply.")
@@ -56,14 +54,13 @@ async def load_candidates() -> list[dict]:
 
 
 async def _telegram_bytes(file_id: str) -> bytes:
-    from aiogram import Bot
-
+    from bot.main import create_telegram_bot
     from config.settings import settings
 
     token = (settings.bot_token or "").strip()
     if not token or not file_id or file_id.startswith("max:"):
         return b""
-    bot = Bot(token=token)
+    bot = create_telegram_bot(token)
     try:
         telegram_file = await bot.get_file(file_id)
         buffer = BytesIO()
@@ -74,11 +71,12 @@ async def _telegram_bytes(file_id: str) -> bytes:
 
 
 async def process_one(row: dict) -> str:
-    from services.cutout_service import ensure_cutout, memory_free_bytes
+    from services.cutout_service import MIN_FREE_BYTES, _log_skipped, ensure_cutout, memory_snapshot
     from services.s3_storage_service import s3_service
 
-    free = memory_free_bytes()
-    if free is not None and free < _MIN_FREE_BYTES:
+    free, limit = memory_snapshot()
+    if free is not None and free < MIN_FREE_BYTES:
+        _log_skipped(free, limit)
         from bot.storage import update_item_metadata
 
         await update_item_metadata(
@@ -100,7 +98,7 @@ async def process_one(row: dict) -> str:
                 logger.info("item_id=%s status=failed", row.get("id"))
                 return "failed"
     if not image:
-        return "failed"
+        return "no_photo"
     status = await ensure_cutout(int(row["user_id"]), int(row["id"]), image)
     return status or "failed"
 
@@ -116,12 +114,18 @@ async def run(
     rows = await (loader or load_candidates)()
     user_id = args.user_id or None
     chosen = select_candidates(rows, user_id=user_id, only_failed=args.only_failed)
-    print(f"candidates={len(chosen)}", file=output)
+    print(f"total={len(chosen)}", file=output)
     if not args.apply:
         print("dry-run", file=output)
         return 0
+    from config.settings import settings
+
+    if not settings.cutout_enabled:
+        print("включи CUTOUT_ENABLED=true", file=output)
+        print("processed=0 failed=0 skipped_memory=0 no_photo=0", file=output)
+        return 2
     limit = args.limit if args.limit and args.limit > 0 else len(chosen)
-    done = failed = skipped = 0
+    done = failed = skipped = missing = 0
     worker = processor or process_one
     for row in chosen[:limit]:
         item_id = row.get("id")
@@ -131,14 +135,19 @@ async def run(
             status = "error"
         if status == "ok":
             done += 1
-        elif status in {"skipped", "skipped_memory"}:
+        elif status == "skipped_memory":
             skipped += 1
+        elif status == "no_photo":
+            missing += 1
         else:
             failed += 1
         print(f"item_id={item_id} status={status}", file=output)
         if args.sleep > 0:
             await asyncio.sleep(args.sleep)
-    print(f"processed={done} failed={failed} skipped={skipped}", file=output)
+    print(
+        f"processed={done} failed={failed} skipped_memory={skipped} no_photo={missing}",
+        file=output,
+    )
     return 0
 
 

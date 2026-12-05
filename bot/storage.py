@@ -793,6 +793,7 @@ def _build_item_payload(row: dict) -> dict[str, str | int | None]:
         "cutout_model": metadata.get("cutout_model"),
         "cutout_v": metadata.get("cutout_v"),
         "cutout_preview": metadata.get("cutout_preview"),
+        "cutout_retry_at": metadata.get("cutout_retry_at"),
     }
 
 

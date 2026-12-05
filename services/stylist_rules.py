@@ -145,9 +145,17 @@ def _slot(item: dict) -> str | None:
     return category
 
 
+_PLAIN_BOOTS = ("ботинки", "ботинок", "boots", "boot")
+
+
+def _keyword_in(text: str, keywords) -> bool:
+    return any(token in text for token in (_fold(token) for token in keywords) if token)
+
+
 def shoe_style(item: dict) -> str | None:
     """rough, sport, casual, smart или None, если это не обувь и стиль не задан."""
     explicit = _fold(item.get("shoe_style")).replace(" ", "")
+    known = explicit in {"rough", "sport", "casual", "smart", "formal"}
     if explicit in {"rough", "sport", "casual", "smart"}:
         return explicit
     if explicit == "formal":
@@ -159,11 +167,14 @@ def shoe_style(item: dict) -> str | None:
         _fold(item.get(key))
         for key in ("type", "display_name", "material")
     )
-    if any(marker in text for marker in rules.get("office_ok_markers") or []):
+    if _keyword_in(text, rules.get("office_ok_markers") or []):
         return "smart"
     if any(token in text for token in _SPORT_KEYWORDS):
         return "sport"
-    if any(token in text for token in rules.get("rough_keywords") or []):
+    if _keyword_in(text, rules.get("rough_keywords") or []):
+        return "rough"
+    # Старые карточки без shoe_style от модели: просто «ботинки» — грубые для офиса.
+    if not known and any(token in text for token in _PLAIN_BOOTS):
         return "rough"
     return None
 
