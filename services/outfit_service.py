@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from io import BytesIO
 
@@ -15,16 +16,54 @@ def settings_cutout_enabled() -> bool:
 
 
 _RETRY_AFTER_SECONDS = 30 * 60
+_QUEUE_MAX_DEFAULT = 8
 _BACKGROUND_CUTOUTS: set[asyncio.Task] = set()
+_QUEUED_ITEMS: set[tuple[int, int]] = set()
 
 
-def _schedule_cutout(user_id: int, item_id: int, photo: bytes) -> None:
-    """Ставит вырезку в общую очередь и не ждёт её в запросе пользователя."""
+def _queue_limit() -> int:
+    raw = os.environ.get("CUTOUT_QUEUE_MAX", str(_QUEUE_MAX_DEFAULT))
+    try:
+        limit = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _QUEUE_MAX_DEFAULT
+    return limit if limit > 0 else _QUEUE_MAX_DEFAULT
+
+
+def _schedule_cutout(user_id: int, item_id: int, photo: bytes) -> bool:
+    """Ставит вырезку в очередь и не ждёт её. Повтор той же вещи и переполненная очередь пропускаются."""
     from services.cutout_service import ensure_cutout
 
-    task = asyncio.create_task(ensure_cutout(user_id, item_id, photo))
+    key = (int(user_id), int(item_id))
+    if key in _QUEUED_ITEMS or len(_QUEUED_ITEMS) >= _queue_limit():
+        return False
+    _QUEUED_ITEMS.add(key)
+
+    async def _run() -> str | None:
+        return await ensure_cutout(user_id, item_id, photo)
+
+    try:
+        task = asyncio.create_task(_run())
+    except Exception:
+        _QUEUED_ITEMS.discard(key)
+        raise
     _BACKGROUND_CUTOUTS.add(task)
-    task.add_done_callback(_BACKGROUND_CUTOUTS.discard)
+
+    def _done(done: asyncio.Task) -> None:
+        _QUEUED_ITEMS.discard(key)
+        _BACKGROUND_CUTOUTS.discard(done)
+        if done.cancelled():
+            return
+        error = done.exception()
+        if error is not None:
+            logger.warning(
+                "Background cutout failed item=%s error=%s",
+                key[1],
+                type(error).__name__,
+            )
+
+    task.add_done_callback(_done)
+    return True
 
 
 def _retry_due(retry_at: str) -> bool:
@@ -129,7 +168,9 @@ class OutfitImageService:
             from services.s3_storage_service import s3_service
 
             png = s3_service.get_cutout(user_id, item_id) if s3_service.enabled else None
-            if png is None and enabled and status != "ok":
+            key = (int(user_id), int(item_id))
+            queued = key in _QUEUED_ITEMS or len(_QUEUED_ITEMS) >= _queue_limit()
+            if png is None and enabled and status != "ok" and not queued:
                 photo = s3_service.get_photo(user_id, item_id) if s3_service.enabled else None
                 if photo:
                     _schedule_cutout(user_id, item_id, photo)

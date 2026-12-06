@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 
 def main() -> int:
+    # Settings требует токен бота. Настоящий токен в процесс не передаётся.
+    if not (os.environ.get("BOT_TOKEN") or os.environ.get("MAX_BOT_TOKEN")):
+        os.environ["BOT_TOKEN"] = "cutout-worker"
     image = sys.stdin.buffer.read()
     if not image:
         print("cutout worker: empty input", file=sys.stderr)

@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from io import BytesIO
+from pathlib import Path
 
 from config.settings import settings
 
@@ -139,14 +140,46 @@ def cutout_timeout_seconds() -> float:
     return float(seconds)
 
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_ENV_KEEP = {
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONIOENCODING",
+    "PYTHONUTF8",
+    "LANG",
+}
+
+
 def worker_argv() -> list[str]:
     return [sys.executable, "-m", "services.cutout_worker"]
 
 
+def worker_cwd() -> str:
+    return str(_PROJECT_ROOT)
+
+
 def _worker_env() -> dict[str, str]:
-    env = os.environ.copy()
+    """В дочерний процесс не попадают токены и ключи родительского бота."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _ENV_KEEP or key.startswith("LC_")
+    }
     env["MALLOC_ARENA_MAX"] = "2"
     env["OMP_NUM_THREADS"] = "2"
+    env["CUTOUT_WORKER"] = "1"
+    env["CUTOUT_MODEL_PATH"] = os.environ.get("CUTOUT_MODEL_PATH") or settings.cutout_model_path
     return env
 
 
@@ -225,16 +258,51 @@ def cutout_png(image_bytes: bytes) -> tuple[bytes | None, str]:
     return buffer.getvalue(), "ok"
 
 
+async def _reap_worker(
+    proc: asyncio.subprocess.Process | None,
+    talk: asyncio.Task | None,
+    clock: asyncio.Task | None,
+) -> None:
+    """Убивает процесс и дожидается задач. Семафор снаружи отпускается только после этого."""
+    try:
+        if clock is not None and not clock.done():
+            clock.cancel()
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        if talk is not None and not talk.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(talk), timeout=2)
+            except Exception:
+                if not talk.done():
+                    talk.cancel()
+                await asyncio.gather(talk, return_exceptions=True)
+        pending = [item for item in (talk, clock) if item is not None]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except Exception:
+                pass
+    except Exception:
+        return
+
+
 async def remove_background(image_bytes: bytes) -> tuple[bytes | None, str]:
     """Одна вырезка за раз, в отдельном процессе. Память проверяется уже под семафором.
 
-    По таймауту процесс убивается и семафор освобождается сразу.
+    По таймауту и при отмене запроса процесс убивается до освобождения семафора.
     Нехватка памяти, таймаут и ошибка модели возвращают None и не роняют загрузку.
     """
     sem = _semaphore()
     await sem.acquire()
     started = time.perf_counter()
     proc: asyncio.subprocess.Process | None = None
+    talk: asyncio.Task | None = None
+    clock: asyncio.Task | None = None
     try:
         free, limit = memory_snapshot()
         needed = min_free_bytes()
@@ -248,56 +316,37 @@ async def remove_background(image_bytes: bytes) -> tuple[bytes | None, str]:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=_worker_env(),
+                cwd=worker_cwd(),
             )
         except Exception:
             _log_result("failed", "spawn", started)
             return None, "failed"
         talk = asyncio.create_task(proc.communicate(image_bytes))
         clock = asyncio.create_task(asyncio.sleep(cutout_timeout_seconds()))
-        try:
-            done, _pending = await asyncio.wait(
-                {talk, clock},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if talk not in done:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(talk, timeout=2)
-                except Exception:
-                    pass
-                _log_result("failed", "timeout", started)
-                return None, "failed"
-            stdout, _stderr = talk.result()
-        except Exception:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(talk, timeout=2)
-                except Exception:
-                    pass
-            _log_result("failed", "error", started)
+        done, _pending = await asyncio.wait(
+            {talk, clock},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if talk not in done:
+            _log_result("failed", "timeout", started)
             return None, "failed"
-        finally:
-            if not clock.done():
-                clock.cancel()
-                try:
-                    await clock
-                except asyncio.CancelledError:
-                    pass
+        stdout, _stderr = talk.result()
         code = proc.returncode
         if code == 0 and stdout and _is_png(stdout):
             _log_result("ok", 0, started)
             return stdout, "ok"
         _log_result("failed", code, started)
         return None, "failed"
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _log_result("failed", "error", started)
+        return None, "failed"
     finally:
-        sem.release()
+        try:
+            await asyncio.shield(_reap_worker(proc, talk, clock))
+        finally:
+            sem.release()
 
 
 async def ensure_cutout(user_id: int, item_id: int, image_bytes: bytes) -> str | None:

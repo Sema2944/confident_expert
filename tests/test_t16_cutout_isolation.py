@@ -20,8 +20,13 @@ except ModuleNotFoundError:
 
 from PIL import Image
 
-from services.cutout_service import min_free_bytes, remove_background
-from services.outfit_service import OutfitImageService, _BACKGROUND_CUTOUTS
+from services.cutout_service import _worker_env, min_free_bytes, remove_background, worker_argv, worker_cwd
+from services.outfit_service import (
+    OutfitImageService,
+    _BACKGROUND_CUTOUTS,
+    _QUEUED_ITEMS,
+    _schedule_cutout,
+)
 from services.s3_storage_service import S3StorageService
 
 _PNG = b"\x89PNG\r\n\x1a\n"
@@ -397,3 +402,175 @@ class RealWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "ok")
         opened = Image.open(io.BytesIO(png)).convert("RGBA")
         self.assertLess(opened.getchannel("A").getextrema()[0], 255)
+
+
+class CancelAndQueueTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._scripts: list[str] = []
+
+    def tearDown(self) -> None:
+        for path in self._scripts:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _script(self, body: str) -> str:
+        path = _write_script(body)
+        self._scripts.append(path)
+        return path
+
+    async def asyncTearDown(self) -> None:
+        for task in list(_BACKGROUND_CUTOUTS):
+            task.cancel()
+        if _BACKGROUND_CUTOUTS:
+            await asyncio.gather(*list(_BACKGROUND_CUTOUTS), return_exceptions=True)
+        _QUEUED_ITEMS.clear()
+
+    async def test_cancel_kills_the_worker_and_frees_the_semaphore(self) -> None:
+        pid_path = self._script("")
+        os.remove(pid_path)
+        script = self._script(
+            "import os, sys, time\n"
+            f"open({pid_path!r}, 'w', encoding='utf-8').write(str(os.getpid()))\n"
+            "time.sleep(300)\n"
+        )
+        fast = self._script(
+            "import sys\n"
+            "sys.stdout.buffer.write(b'\\x89PNG\\r\\n\\x1a\\n')\n"
+        )
+        child = 0
+        try:
+            with patch("services.cutout_service.worker_argv", return_value=[sys.executable, script]):
+                task = asyncio.create_task(remove_background(b"photo"))
+                for _ in range(60):
+                    if os.path.exists(pid_path) and Path(pid_path).stat().st_size:
+                        break
+                    await asyncio.sleep(0.05)
+                child = int(Path(pid_path).read_text(encoding="utf-8"))
+                await asyncio.sleep(0.5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            deadline = asyncio.get_running_loop().time() + 2
+            while _process_alive(child) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.05)
+            self.assertFalse(_process_alive(child))
+            if os.name != "nt":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
+            with patch("services.cutout_service.worker_argv", return_value=[sys.executable, fast]):
+                png, status = await asyncio.wait_for(remove_background(b"next"), timeout=2)
+            self.assertEqual(status, "ok")
+            self.assertTrue(png.startswith(_PNG))
+        finally:
+            if child and _process_alive(child):
+                try:
+                    os.kill(child, 9)
+                except OSError:
+                    pass
+
+    async def test_same_item_is_queued_once_and_can_be_queued_again_after_finish(self) -> None:
+        calls = {"n": 0}
+        gate = asyncio.Event()
+
+        async def _slow(_user_id, _item_id, _photo):
+            calls["n"] += 1
+            await gate.wait()
+            return "ok"
+
+        with patch("services.cutout_service.ensure_cutout", new=_slow):
+            results = [_schedule_cutout(1, 7, b"photo-bytes") for _ in range(5)]
+            await asyncio.sleep(0)
+            self.assertEqual(results, [True, False, False, False, False])
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(_QUEUED_ITEMS, {(1, 7)})
+            gate.set()
+            await asyncio.wait(set(_BACKGROUND_CUTOUTS), timeout=1)
+        self.assertEqual(_QUEUED_ITEMS, set())
+        with patch("services.cutout_service.ensure_cutout", new=_slow):
+            self.assertTrue(_schedule_cutout(1, 7, b"photo-bytes"))
+            await asyncio.sleep(0)
+        self.assertEqual(calls["n"], 2)
+
+    async def test_queue_stops_at_eight_distinct_items(self) -> None:
+        async def _slow(*_args):
+            await asyncio.Event().wait()
+
+        with patch("services.cutout_service.ensure_cutout", new=_slow):
+            accepted = [_schedule_cutout(1, item_id, b"x") for item_id in range(10)]
+        self.assertEqual(accepted, [True] * 8 + [False, False])
+        self.assertEqual(len(_QUEUED_ITEMS), 8)
+        self.assertEqual(len(_BACKGROUND_CUTOUTS), 8)
+
+    async def test_background_exception_is_logged_and_does_not_block_the_next_item(self) -> None:
+        async def _boom(*_args):
+            raise RuntimeError("cutout-broke")
+
+        async def _ok(*_args):
+            return "ok"
+
+        with patch("services.cutout_service.ensure_cutout", new=_boom):
+            with self.assertLogs("services.outfit_service", level="WARNING") as captured:
+                self.assertTrue(_schedule_cutout(3, 9, b"secret-photo-bytes"))
+                await asyncio.wait(set(_BACKGROUND_CUTOUTS), timeout=1)
+        self.assertTrue(any("RuntimeError" in line and "item=9" in line for line in captured.output))
+        self.assertFalse(any("secret-photo-bytes" in line for line in captured.output))
+        self.assertNotIn((3, 9), _QUEUED_ITEMS)
+        with patch("services.cutout_service.ensure_cutout", new=_ok):
+            self.assertTrue(_schedule_cutout(3, 10, b"other"))
+            await asyncio.wait(set(_BACKGROUND_CUTOUTS), timeout=1)
+        self.assertNotIn((3, 10), _QUEUED_ITEMS)
+
+    async def test_photo_is_not_downloaded_when_the_item_is_already_queued(self) -> None:
+        service = OutfitImageService()
+        downloads = {"n": 0}
+
+        def _photo(_user_id, _item_id):
+            downloads["n"] += 1
+            return b"jpeg"
+
+        async def _slow(*_args):
+            await asyncio.Event().wait()
+
+        with (
+            patch("services.outfit_service.settings_cutout_enabled", return_value=True),
+            patch.object(S3StorageService, "enabled", new=True),
+            patch("services.s3_storage_service.s3_service.get_cutout", return_value=None),
+            patch("services.s3_storage_service.s3_service.get_photo", side_effect=_photo),
+            patch("services.cutout_service.ensure_cutout", new=_slow),
+        ):
+            await service._load_cutout(1, 7, "", "")
+            await service._load_cutout(1, 7, "", "")
+        self.assertEqual(downloads["n"], 1)
+        self.assertIn((1, 7), _QUEUED_ITEMS)
+
+    def test_worker_env_keeps_the_model_path_and_drops_tokens(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"BOT_TOKEN": "secret-token", "CUTOUT_MODEL_PATH": "C:/models/u2netp.onnx", "PATH": os.environ.get("PATH", "")},
+        ):
+            env = _worker_env()
+        self.assertNotIn("BOT_TOKEN", env)
+        self.assertEqual(env["CUTOUT_MODEL_PATH"], "C:/models/u2netp.onnx")
+        self.assertEqual(env["MALLOC_ARENA_MAX"], "2")
+        self.assertEqual(env["CUTOUT_WORKER"], "1")
+
+    async def test_worker_module_imports_from_another_directory(self) -> None:
+        previous = os.getcwd()
+        os.chdir(tempfile.gettempdir())
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *worker_argv(),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=_worker_env(),
+                cwd=worker_cwd(),
+            )
+            _stdout, stderr = await asyncio.wait_for(proc.communicate(b"not-an-image"), timeout=20)
+        finally:
+            os.chdir(previous)
+        self.assertNotIn(b"No module named", stderr)
+        self.assertIn(b"cutout worker failed", stderr)
+        self.assertEqual(proc.returncode, 1)
