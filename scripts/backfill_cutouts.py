@@ -71,11 +71,12 @@ async def _telegram_bytes(file_id: str) -> bytes:
 
 
 async def process_one(row: dict) -> str:
-    from services.cutout_service import MIN_FREE_BYTES, _log_skipped, ensure_cutout, memory_snapshot
+    from services.cutout_service import _log_skipped, ensure_cutout, memory_snapshot, min_free_bytes
     from services.s3_storage_service import s3_service
 
     free, limit = memory_snapshot()
-    if free is not None and free < MIN_FREE_BYTES:
+    needed = min_free_bytes()
+    if needed > 0 and free is not None and free < needed:
         _log_skipped(free, limit)
         from bot.storage import update_item_metadata
 

@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import os
 import time
 from io import BytesIO
 
@@ -14,6 +16,54 @@ def settings_cutout_enabled() -> bool:
 
 
 _RETRY_AFTER_SECONDS = 30 * 60
+_QUEUE_MAX_DEFAULT = 8
+_BACKGROUND_CUTOUTS: set[asyncio.Task] = set()
+_QUEUED_ITEMS: set[tuple[int, int]] = set()
+
+
+def _queue_limit() -> int:
+    raw = os.environ.get("CUTOUT_QUEUE_MAX", str(_QUEUE_MAX_DEFAULT))
+    try:
+        limit = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return _QUEUE_MAX_DEFAULT
+    return limit if limit > 0 else _QUEUE_MAX_DEFAULT
+
+
+def _schedule_cutout(user_id: int, item_id: int, photo: bytes) -> bool:
+    """Ставит вырезку в очередь и не ждёт её. Повтор той же вещи и переполненная очередь пропускаются."""
+    from services.cutout_service import ensure_cutout
+
+    key = (int(user_id), int(item_id))
+    if key in _QUEUED_ITEMS or len(_QUEUED_ITEMS) >= _queue_limit():
+        return False
+    _QUEUED_ITEMS.add(key)
+
+    async def _run() -> str | None:
+        return await ensure_cutout(user_id, item_id, photo)
+
+    try:
+        task = asyncio.create_task(_run())
+    except Exception:
+        _QUEUED_ITEMS.discard(key)
+        raise
+    _BACKGROUND_CUTOUTS.add(task)
+
+    def _done(done: asyncio.Task) -> None:
+        _QUEUED_ITEMS.discard(key)
+        _BACKGROUND_CUTOUTS.discard(done)
+        if done.cancelled():
+            return
+        error = done.exception()
+        if error is not None:
+            logger.warning(
+                "Background cutout failed item=%s error=%s",
+                key[1],
+                type(error).__name__,
+            )
+
+    task.add_done_callback(_done)
+    return True
 
 
 def _retry_due(retry_at: str) -> bool:
@@ -40,19 +90,24 @@ class OutfitImageService:
         wanted = [category for category in self._CATEGORY_ORDER if items_payload.get(category)]
         cutouts: dict[str, object] = {}
         originals: dict[str, object] = {}
+        labels: dict[str, str] = {}
         for category in wanted:
             file_id = next((value for value in items_payload.get(category, []) if value), None)
             if not file_id:
+                labels[category] = "none"
                 continue
             s3_info = (s3_items or {}).get(file_id)
             user_id = s3_info[0] if s3_info else None
             item_id = s3_info[1] if s3_info else None
             cutout_status = str(s3_info[2] or "") if s3_info and len(s3_info) > 2 else ""
             retry_at = str(s3_info[3] or "") if s3_info and len(s3_info) > 3 else ""
+            labels[category] = cutout_status or "none"
             cutout = await self._load_cutout(user_id, item_id, cutout_status, retry_at)
             if cutout is not None:
                 cutouts[category] = cutout
                 continue
+            if cutout_status == "ok":
+                labels[category] = "opaque"
             image = await self._download_image(
                 bot=bot, file_id=file_id,
                 user_id=user_id, item_id=item_id,
@@ -66,6 +121,17 @@ class OutfitImageService:
 
             composed = render_collage(cutouts, occasion=occasion, season=season)
         else:
+            missing = [
+                f"{category}:{labels.get(category, 'none')}"
+                for category in wanted
+                if category not in cutouts
+            ]
+            present = [category for category in wanted if category in cutouts]
+            logger.info(
+                "collage_fallback missing=[%s] with_cutout=[%s]",
+                ",".join(missing),
+                ",".join(present),
+            )
             merged = {}
             for category in wanted:
                 image = originals.get(category) or cutouts.get(category)
@@ -102,14 +168,12 @@ class OutfitImageService:
             from services.s3_storage_service import s3_service
 
             png = s3_service.get_cutout(user_id, item_id) if s3_service.enabled else None
-            if png is None and enabled and status != "ok":
+            key = (int(user_id), int(item_id))
+            queued = key in _QUEUED_ITEMS or len(_QUEUED_ITEMS) >= _queue_limit()
+            if png is None and enabled and status != "ok" and not queued:
                 photo = s3_service.get_photo(user_id, item_id) if s3_service.enabled else None
                 if photo:
-                    from services.cutout_service import ensure_cutout
-
-                    fresh = await ensure_cutout(user_id, item_id, photo)
-                    if fresh == "ok":
-                        png = s3_service.get_cutout(user_id, item_id)
+                    _schedule_cutout(user_id, item_id, photo)
             if not png:
                 return None
             image = Image.open(BytesIO(png))

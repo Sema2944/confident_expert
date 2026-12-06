@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import logging
 import os
@@ -106,28 +105,14 @@ def _office_wardrobe() -> list[dict]:
 
 class CutoutServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_error_bad_ratio_timeout_and_low_memory_return_none(self) -> None:
+        # Ошибка модели и плохая маска остаются в cutout_png. Процесс воркера
+        # переводит их в failed; это проверяет tests/test_t16_cutout_isolation.py.
         with patch("services.cutout_service._run_model", side_effect=RuntimeError("model")):
-            png, status = await remove_background(_jpeg())
-        self.assertIsNone(png)
-        self.assertEqual(status, "failed")
+            with self.assertRaises(RuntimeError):
+                cutout_png(_jpeg())
 
         with patch("services.cutout_service._get_session", return_value=_session(0.0)):
-            png, status = await remove_background(_jpeg())
-        self.assertIsNone(png)
-        self.assertEqual(status, "failed")
-
-        async def _finished(*_args, **_kwargs):
-            return None, "failed"
-
-        async def _timeout(_awaitable, _timeout):
-            raise TimeoutError()
-
-        with (
-            patch("services.cutout_service.asyncio.to_thread", _finished),
-            patch("services.cutout_service.asyncio.wait_for", side_effect=_timeout),
-        ):
-            png, status = await remove_background(_jpeg())
-        await asyncio.sleep(0)
+            png, status = cutout_png(_jpeg())
         self.assertIsNone(png)
         self.assertEqual(status, "failed")
 
@@ -203,7 +188,7 @@ class CutoutServiceTests(unittest.IsolatedAsyncioTestCase):
             patch("services.s3_storage_service.settings.s3_access_key", "test-key"),
             patch("services.s3_storage_service.settings.s3_secret_key", "test-secret"),
             patch("services.s3_storage_service.s3_service.upload_cutout", side_effect=_upload),
-            patch("services.cutout_service._get_session", return_value=_session(1.0)),
+            patch("services.cutout_service.remove_background", new=AsyncMock(return_value=(png, "ok"))),
             patch("bot.storage.update_item_metadata", new=AsyncMock()),
         ):
             saved_status = await ensure_cutout(7, 9, _jpeg())

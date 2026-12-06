@@ -1,11 +1,16 @@
+import os
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from bot.runtime import normalize_tg_mode, resolve_database_url
 
+# Воркер вырезки не читает .env: туда складываются токены, которые ему не нужны.
+_ENV_FILE = None if os.environ.get("CUTOUT_WORKER") == "1" else ".env"
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
+    model_config = SettingsConfigDict(env_file=_ENV_FILE, case_sensitive=False, extra="ignore")
 
     bot_token: str | None = None
     ai_api_key: str | None = None
@@ -26,6 +31,10 @@ class Settings(BaseSettings):
     # Вырезка фона при загрузке. false — бот работает как раньше, с исходным фото.
     cutout_enabled: bool = False
     cutout_model_path: str = "/opt/models/u2netp.onnx"
+    # Свободные МБ cgroup, ниже которых вырезка не стартует. 0 — не проверять.
+    cutout_min_free_mb: int = 350
+    # Сколько секунд ждать процесс вырезки. Допустимо 1..60.
+    cutout_timeout_seconds: int = 20
     stt_api_key: str | None = None
     fashion_trend_feeds: str | None = None
     max_items_per_user: int = 60
