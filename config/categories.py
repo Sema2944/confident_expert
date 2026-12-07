@@ -164,6 +164,7 @@ ITEM_TYPE_CATEGORY.update(_typed(
     "mules", "slides", "slippers", "oxfords", "oxford", "derby", "pumps",
     "chelsea boots", "running shoes", "trainers", "flip flops", "espadrilles",
     "ugg boots", "uggs", "shoes", "shoe",
+    "boot", "ботинок", "suede boot", "suede boots", "ankle boot",
     "кроссовки", "ботинки", "ботильоны", "сапоги", "лоферы", "туфли",
     "сандалии", "балетки", "мюли", "шлёпанцы", "тапочки", "оксфорды",
     "слипоны", "берцы", "лодочки", "челси", "угги", "вьетнамки", "эспадрильи",
@@ -178,6 +179,25 @@ ITEM_TYPE_CATEGORY.update(_typed(
     "headwear",
     "hat", "cap", "beanie",
 ))
+
+
+_SHOE_TOKENS = {
+    "boot", "boots", "shoe", "shoes", "sneaker", "sneakers",
+    "ботинок", "ботинки", "кроссовки", "лоферы", "туфли", "сандалии",
+    "сапоги", "ботильоны", "кеды", "мокасины", "слипоны",
+}
+_SHOE_PREFIXES = ("ботин", "кроссов", "ботильон", "сапог")
+
+
+def type_is_clearly_shoes(item_type: str | None) -> bool:
+    """Тип явно про обувь, даже если в базе категория сохранилась как верх."""
+    if category_from_item_type(item_type) == "shoes":
+        return True
+    folded = _fold_item_type(item_type or "")
+    tokens = folded.split()
+    if any(token in _SHOE_TOKENS for token in tokens):
+        return True
+    return any(token.startswith(prefix) for token in tokens for prefix in _SHOE_PREFIXES)
 
 
 def category_from_item_type(item_type: str | None) -> str | None:

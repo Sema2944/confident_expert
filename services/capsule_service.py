@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from services.gender_fit import item_fits_viewer
 from bot.storage import (
     add_item_to_capsule,
     create_capsule,
@@ -36,8 +37,37 @@ _CAPSULE_RULES: dict[str, dict] = {
 }
 
 
-def _item_matches_capsule(item: dict, rule: dict) -> bool:
+def _norm_attr(value: object) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def _same_name_type_color(left: dict, right: dict) -> bool:
+    """Вторая вещь с тем же названием, типом и цветом в одну капсулу не кладётся."""
+    name = _norm_attr(left.get("display_name"))
+    kind = _norm_attr(left.get("type"))
+    color = _norm_attr(left.get("primary_color"))
+    if not name and not kind:
+        return False
+    return (
+        name == _norm_attr(right.get("display_name"))
+        and kind == _norm_attr(right.get("type"))
+        and color == _norm_attr(right.get("primary_color"))
+    )
+
+
+def _unique_pieces(items: list[dict]) -> list[dict]:
+    kept: list[dict] = []
+    for item in items:
+        if any(_same_name_type_color(item, other) for other in kept):
+            continue
+        kept.append(item)
+    return kept
+
+
+def _item_matches_capsule(item: dict, rule: dict, viewer_gender: str | None = None) -> bool:
     """Check if an item matches a capsule rule."""
+    if not item_fits_viewer(item, viewer_gender):
+        return False
     formality = (item.get("formality") or "").strip().lower()
     category = (item.get("category") or "").strip().lower()
 
@@ -50,25 +80,25 @@ def _item_matches_capsule(item: dict, rule: dict) -> bool:
     return formality_match
 
 
-def suggest_capsules_for_item(item: dict) -> list[str]:
+def suggest_capsules_for_item(item: dict, viewer_gender: str | None = None) -> list[str]:
     """Return capsule names that this item could belong to."""
     suggestions = []
     for name, rule in _CAPSULE_RULES.items():
-        if _item_matches_capsule(item, rule):
+        if _item_matches_capsule(item, rule, viewer_gender):
             suggestions.append(name)
 
     # Neutral basics (black, white, grey, navy, beige) go into all non-sport capsules
     color = (item.get("primary_color") or "").strip().lower()
     _NEUTRAL = {"black", "white", "gray", "grey", "navy", "beige", "brown",
                 "чёрный", "белый", "серый", "бежевый", "тёмно-синий", "коричневый"}
-    if color in _NEUTRAL and not suggestions:
+    if color in _NEUTRAL and not suggestions and item_fits_viewer(item, viewer_gender):
         # Neutral items without specific formality → suggest Casual + Office
         suggestions = ["Офис", "Кэжуал"]
 
     return suggestions
 
 
-async def auto_create_capsules(user_id: int) -> list[dict]:
+async def auto_create_capsules(user_id: int, viewer_gender: str | None = None) -> list[dict]:
     """Analyse user wardrobe and create capsules automatically.
 
     Returns list of created capsules with counts.
@@ -86,7 +116,9 @@ async def auto_create_capsules(user_id: int) -> list[dict]:
         if capsule_name in existing_names:
             continue
 
-        matching_items = [it for it in items if _item_matches_capsule(it, rule)]
+        matching_items = _unique_pieces(
+            [it for it in items if _item_matches_capsule(it, rule, viewer_gender)]
+        )
         if len(matching_items) < 2:
             continue
 

@@ -2160,6 +2160,115 @@ async def cmd_style_advice(message: Message) -> None:
         await message.answer("Не удалось подготовить советы. Попробуй позже.")
 
 
+def _capsule_category_label(item: dict) -> str:
+    """В подписи капсулы обувь не называется верхом, если тип явно про обувь."""
+    from config.categories import type_is_clearly_shoes
+
+    if type_is_clearly_shoes(str(item.get("type") or "")):
+        return "Обувь"
+    cat = str(item.get("category") or "")
+    if cat == "accessory":
+        cat = "accessories"
+    return _CAT_SHORT.get(cat, cat)
+
+
+def _capsule_caption(capsule: dict, items: list[dict], page: int) -> str:
+    icon = capsule.get("icon") or "👗"
+    name = capsule.get("name") or "Капсула"
+    start = page * _WARDROBE_PAGE_SIZE
+    page_items = items[start:start + _WARDROBE_PAGE_SIZE]
+    lines = [f"{icon} {name} ({len(items)} вещей)\n"]
+    for offset, item in enumerate(page_items, start=1):
+        lines.append(f"{start + offset}. {_capsule_category_label(item)} — {_item_title(item)}")
+    return "\n".join(lines)
+
+
+def _capsule_page_keyboard(capsule_id: int, items: list[dict], page: int) -> InlineKeyboardMarkup:
+    page_count = max(1, (len(items) + _WARDROBE_PAGE_SIZE - 1) // _WARDROBE_PAGE_SIZE)
+    page = min(max(page, 0), page_count - 1)
+    start = page * _WARDROBE_PAGE_SIZE
+    page_items = items[start:start + _WARDROBE_PAGE_SIZE]
+    rows: list[list[InlineKeyboardButton]] = []
+    number_row: list[InlineKeyboardButton] = []
+    for offset, item in enumerate(page_items, start=1):
+        number_row.append(InlineKeyboardButton(
+            text=str(start + offset),
+            callback_data=f"wardrobe:item:{int(item['id'])}",
+        ))
+        if len(number_row) == 4:
+            rows.append(number_row)
+            number_row = []
+    if number_row:
+        rows.append(number_row)
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="Назад", callback_data=f"capsule:view:{capsule_id}:{page - 1}"))
+    if page < page_count - 1:
+        nav.append(InlineKeyboardButton(text="Дальше", callback_data=f"capsule:view:{capsule_id}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.extend(capsule_detail_keyboard(capsule_id).inline_keyboard)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _visible_capsule_items(items: list[dict], gender: str | None) -> list[dict]:
+    from services.gender_fit import item_fits_viewer
+
+    if gender != "male":
+        return list(items)
+    return [item for item in items if item_fits_viewer(item, "male")]
+
+
+async def _show_capsule(
+    message: Message,
+    user_id: int,
+    capsule: dict,
+    items: list[dict],
+    page: int = 0,
+    gender: str | None = None,
+) -> None:
+    """Коллаж с номерами и тот же список подписью. Без коллажа остаётся текст."""
+    capsule_id = int(capsule["id"])
+    icon = capsule.get("icon") or "👗"
+    name = capsule.get("name") or "Капсула"
+    visible = _visible_capsule_items(items, gender)
+    if not items:
+        await message.answer(
+            f"{icon} {name}\n\nКапсула пока пуста. Добавь вещи!",
+            reply_markup=capsule_detail_keyboard(capsule_id),
+        )
+        return
+    if not visible:
+        await message.answer(
+            "Для мужского силуэта в этой капсуле нет подходящих вещей.",
+            reply_markup=capsule_detail_keyboard(capsule_id),
+        )
+        return
+    page_count = max(1, (len(visible) + _WARDROBE_PAGE_SIZE - 1) // _WARDROBE_PAGE_SIZE)
+    page = min(max(page, 0), page_count - 1)
+    start = page * _WARDROBE_PAGE_SIZE
+    page_items = visible[start:start + _WARDROBE_PAGE_SIZE]
+    caption = _capsule_caption(capsule, visible, page)
+    keyboard = _capsule_page_keyboard(capsule_id, visible, page)
+    tiles = [
+        (start + offset, _tile_photo(user_id, int(item["id"])))
+        for offset, item in enumerate(page_items, start=1)
+    ]
+    try:
+        from services.wardrobe_board import render_numbered_collage
+
+        photo = render_numbered_collage(tiles)
+        await safe_answer_photo(
+            message,
+            photo=BufferedInputFile(photo, filename="capsule.jpg"),
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    except Exception:
+        logging.exception("Capsule collage failed, sending the list")
+        await message.answer(caption, reply_markup=keyboard)
+
+
 # ── Капсулы гардероба ──────────────────────────────────────────
 
 
@@ -2190,13 +2299,21 @@ async def capsule_list_handler(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "capsule:auto")
-async def capsule_auto_create(callback: CallbackQuery) -> None:
+async def capsule_auto_create(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_answer(callback)
     if not callback.message:
         return
     from services.capsule_service import auto_create_capsules
-    created = await auto_create_capsules(callback.from_user.id)
+    data = await state.get_data()
+    gender = data.get("viewer_gender") if isinstance(data, dict) else None
+    fit = gender if gender in {"male", "female"} else None
+    created = await auto_create_capsules(callback.from_user.id, viewer_gender=fit)
     if not created:
+        capsules = await get_user_capsules(callback.from_user.id)
+        if capsules:
+            await callback.message.answer("Капсулы уже собраны.")
+            await callback.message.answer("💊 Твои капсулы:", reply_markup=capsule_list_keyboard(capsules))
+            return
         await callback.message.answer(
             "Не удалось создать капсулы автоматически.\n"
             "Добавь больше вещей с разным стилем (офисный, повседневный, спортивный)."
@@ -2237,34 +2354,22 @@ async def capsule_create_name_handler(message: Message, state: FSMContext) -> No
 
 
 @router.callback_query(F.data.startswith("capsule:view:"))
-async def capsule_view(callback: CallbackQuery) -> None:
+async def capsule_view(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_answer(callback)
-    if not callback.message:
+    if not callback.message or not callback.data:
         return
-    capsule_id = int(callback.data.split(":")[2])
+    parts = callback.data.split(":")
+    capsule_id = int(parts[2])
+    page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
     user_id = callback.from_user.id
     capsule = await get_capsule_by_id(user_id, capsule_id)
     if not capsule:
         await callback.message.answer("Капсула не найдена.")
         return
     items = await get_capsule_items(user_id, capsule_id)
-    icon = capsule.get("icon") or "👗"
-    name = capsule.get("name") or "Капсула"
-    if not items:
-        await callback.message.answer(
-            f"{icon} {name}\n\nКапсула пока пуста. Добавь вещи!",
-            reply_markup=capsule_detail_keyboard(capsule_id),
-        )
-        return
-    lines = [f"{icon} {name} ({len(items)} вещей)\n"]
-    for i, item in enumerate(items, 1):
-        title = _item_title(item)
-        cat = _CAT_SHORT.get(item.get("category", ""), "")
-        lines.append(f"{i}. {cat} — {title}")
-    await callback.message.answer(
-        "\n".join(lines),
-        reply_markup=capsule_detail_keyboard(capsule_id),
-    )
+    data = await state.get_data()
+    gender = data.get("viewer_gender") if isinstance(data, dict) else None
+    await _show_capsule(callback.message, user_id, capsule, items, page, gender)
 
 
 @router.callback_query(F.data.regexp(r"^capsule:delete_yes:\d+$"))
@@ -2339,21 +2444,10 @@ async def capsule_add_item_handler(callback: CallbackQuery) -> None:
         await callback.message.answer("Вещь добавлена в капсулу!")
     else:
         await callback.message.answer("Вещь уже в этой капсуле.")
-    # Show capsule again
     capsule = await get_capsule_by_id(callback.from_user.id, capsule_id)
     if capsule:
         items = await get_capsule_items(callback.from_user.id, capsule_id)
-        icon = capsule.get("icon") or "👗"
-        name = capsule.get("name") or "Капсула"
-        lines = [f"{icon} {name} ({len(items)} вещей)\n"]
-        for i, item in enumerate(items, 1):
-            title = _item_title(item)
-            cat = _CAT_SHORT.get(item.get("category", ""), "")
-            lines.append(f"{i}. {cat} — {title}")
-        await callback.message.answer(
-            "\n".join(lines),
-            reply_markup=capsule_detail_keyboard(capsule_id),
-        )
+        await _show_capsule(callback.message, callback.from_user.id, capsule, items)
 
 
 @router.callback_query(F.data.startswith("capsule:rmitem:"))
@@ -2370,17 +2464,7 @@ async def capsule_remove_item_handler(callback: CallbackQuery) -> None:
     capsule = await get_capsule_by_id(callback.from_user.id, capsule_id)
     if capsule:
         items = await get_capsule_items(callback.from_user.id, capsule_id)
-        icon = capsule.get("icon") or "👗"
-        name = capsule.get("name") or "Капсула"
-        lines = [f"{icon} {name} ({len(items)} вещей)\n"]
-        for i, item in enumerate(items, 1):
-            title = _item_title(item)
-            cat = _CAT_SHORT.get(item.get("category", ""), "")
-            lines.append(f"{i}. {cat} — {title}")
-        await callback.message.answer(
-            "\n".join(lines),
-            reply_markup=capsule_detail_keyboard(capsule_id),
-        )
+        await _show_capsule(callback.message, callback.from_user.id, capsule, items)
 
 
 @router.callback_query(F.data.startswith("capsule:outfit:"))
