@@ -287,6 +287,74 @@ class MaxItemCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback["attachments"], [keyboard])
 
 
+class ConfirmOnceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev = storage._STORAGE_PATH
+        storage._STORAGE_PATH = Path(self._tmpdir.name) / "wardrobe.sqlite3"
+        await init_storage()
+        self.user_id = 5103
+
+    async def asyncTearDown(self) -> None:
+        storage._STORAGE_PATH = self._prev
+        self._tmpdir.cleanup()
+
+    def test_things_word(self) -> None:
+        from services.wardrobe_sections import _things_word
+
+        self.assertEqual(
+            [_things_word(count) for count in (1, 2, 5, 11, 21)],
+            ["вещь", "вещи", "вещей", "вещей", "вещь"],
+        )
+
+    async def test_max_repeat_yes_does_not_delete_again(self) -> None:
+        first = await add_item(user_id=self.user_id, category="top", telegram_file_id="a", display_name="Одна")
+        await add_item(user_id=self.user_id, category="shoes", telegram_file_id="b", display_name="Две")
+        context = _Context(pending_selection=[first], pending_confirm="wsel")
+        yes = _max_event("wsel:yes", self.user_id)
+        with patch("services.s3_storage_service.s3_service") as s3:
+            await cb_select_yes(yes, context)
+            self.assertEqual(len(await get_items(self.user_id)), 1)
+            again = _max_event("wsel:yes", self.user_id)
+            await cb_select_yes(again, context)
+            self.assertEqual(len(await get_items(self.user_id)), 1)
+            s3.delete_photo.assert_called_once_with(self.user_id, first)
+        self.assertEqual(yes.answer.await_args.kwargs["new_text"], "Удалено")
+        self.assertEqual(yes.answer.await_args.kwargs["attachments"], [])
+
+        await add_item(user_id=self.user_id, category="top", telegram_file_id="c", display_name="Третья")
+        fresh = _Context(pending_selection=[first], pending_confirm="wsel")
+        no = _max_event("wsel:no", self.user_id)
+        await cb_select_no(no, fresh)
+        self.assertEqual(no.answer.await_args.kwargs["new_text"], "Хорошо, не удаляю")
+        self.assertEqual(len(await get_items(self.user_id)), 2)
+        stale = _max_event("wsel:yes", self.user_id)
+        await cb_select_yes(stale, fresh)
+        self.assertEqual(len(await get_items(self.user_id)), 2)
+
+    async def test_max_clear_yes_is_single_use(self) -> None:
+        await add_item(user_id=self.user_id, category="top", telegram_file_id="a", display_name="Одна")
+        await add_item(user_id=self.user_id, category="top", telegram_file_id="b", display_name="Две")
+        context = _Context()
+        ask = _max_event("wclear:ask", self.user_id)
+        await cb_clear_ask(ask, context)
+        self.assertIn("Удалить все 2 вещи?", ask.bot.send_message.await_args.kwargs["text"])
+        yes = _max_event("wclear:yes", self.user_id)
+        with patch("services.s3_storage_service.s3_service") as s3:
+            await cb_clear_yes(yes, context)
+            self.assertEqual(await get_items(self.user_id), [])
+            await add_item(user_id=self.user_id, category="shoes", telegram_file_id="c", display_name="Новая")
+            again = _max_event("wclear:yes", self.user_id)
+            await cb_clear_yes(again, context)
+            s3.delete_photo.assert_called()
+        self.assertEqual(len(await get_items(self.user_id)), 1)
+        self.assertEqual(again.answer.await_args.kwargs["new_text"], "Удалено")
+        no = _max_event("wclear:no", self.user_id)
+        await cb_clear_no(no, _Context(pending_confirm="wclear"))
+        self.assertEqual(no.answer.await_args.kwargs["new_text"], "Хорошо, не удаляю")
+        self.assertEqual(len(await get_items(self.user_id)), 1)
+
+
 class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

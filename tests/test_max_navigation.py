@@ -1,4 +1,4 @@
-"""MAX: повод без сезона и авто-раскладка «Положил в …»."""
+"""MAX: повод без сезона и авто-раскладка «Положила в …»."""
 
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -79,7 +79,7 @@ class MaxNavigationTests(unittest.IsolatedAsyncioTestCase):
                 photo_bytes=b"",
                 photo_url="https://example.test/photo",
             )
-        self.assertEqual(text, "Положил в Верх: вещь без названия")
+        self.assertEqual(text, "Положила в Верх: вещь без названия")
         self.assertEqual(renamed.await_args.kwargs["display_name"], "вещь без названия")
         button = markup.payload.buttons[0][0]
         self.assertEqual(button.text, "Не туда")

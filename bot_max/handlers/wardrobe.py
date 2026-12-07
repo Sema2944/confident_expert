@@ -29,6 +29,7 @@ from services.wardrobe_sections import (
     moved_message,
     recognized_category,
     section_name,
+    _things_word,
 )
 
 logger = logging.getLogger(__name__)
@@ -477,9 +478,10 @@ async def cb_clear_ask(event: MessageCallback, context: MemoryContext):
     chat_id = event.message.recipient.chat_id if event.message else None
     if not chat_id:
         return
+    await context.update_data(pending_confirm="wclear")
     await event.bot.send_message(
         chat_id=chat_id,
-        text=f"Удалить все {total} вещей?",
+        text=f"Удалить все {total} {_things_word(total)}?",
         attachments=[_inline_kb([[
             CallbackButton(text="Да", payload="wclear:yes"),
             CallbackButton(text="Нет", payload="wclear:no"),
@@ -489,19 +491,29 @@ async def cb_clear_ask(event: MessageCallback, context: MemoryContext):
 
 @router.message_callback(F.callback.payload == "wclear:no")
 async def cb_clear_no(event: MessageCallback, context: MemoryContext):
-    await event.answer()
-    chat_id = event.message.recipient.chat_id if event.message else None
+    await context.update_data(pending_confirm=None)
+    await _replace_confirm(event, "Хорошо, не удаляю")
+    chat_id = _chat_id(event)
     if chat_id:
         await _send_max_wardrobe(event.bot, chat_id, await get_items(event.callback.user.user_id))
 
 
 @router.message_callback(F.callback.payload == "wclear:yes")
 async def cb_clear_yes(event: MessageCallback, context: MemoryContext):
-    await event.answer()
+    data = await context.get_data()
+    if data.get("pending_confirm") != "wclear":
+        await _replace_confirm(event, "Удалено")
+        return
     user_id = event.callback.user.user_id
+    await context.update_data(pending_confirm=None, pending_selection=None)
+    items = await get_items(user_id)
+    if not items:
+        await _replace_confirm(event, "Удалено")
+        return
     removed = await clear_user_items(user_id)
     _purge_stored_photos(user_id, removed)
-    chat_id = event.message.recipient.chat_id if event.message else None
+    await _replace_confirm(event, "Удалено")
+    chat_id = _chat_id(event)
     if chat_id:
         await _send_max_wardrobe(event.bot, chat_id, [])
 
@@ -589,9 +601,10 @@ async def cb_select_ask(event: MessageCallback, context: MemoryContext):
     if not selected:
         await event.bot.send_message(chat_id=chat_id, text="Сначала отметь номера.")
         return
+    await context.update_data(pending_confirm="wsel")
     await event.bot.send_message(
         chat_id=chat_id,
-        text=f"Удалить {len(selected)} вещей?",
+        text=f"Удалить {len(selected)} {_things_word(len(selected))}?",
         attachments=[_inline_kb([[
             CallbackButton(text="Да", payload="wsel:yes"),
             CallbackButton(text="Нет", payload="wsel:no"),
@@ -601,12 +614,13 @@ async def cb_select_ask(event: MessageCallback, context: MemoryContext):
 
 @router.message_callback(F.callback.payload == "wsel:no")
 async def cb_select_no(event: MessageCallback, context: MemoryContext):
-    await event.answer()
-    chat_id = event.message.recipient.chat_id if event.message else None
-    if not chat_id:
-        return
     data = await context.get_data()
     selected = _id_set(data.get("pending_selection"))
+    await context.update_data(pending_confirm=None)
+    await _replace_confirm(event, "Хорошо, не удаляю")
+    chat_id = _chat_id(event)
+    if not chat_id:
+        return
     items = await get_items(event.callback.user.user_id)
     await event.bot.send_message(
         chat_id=chat_id,
@@ -617,18 +631,24 @@ async def cb_select_no(event: MessageCallback, context: MemoryContext):
 
 @router.message_callback(F.callback.payload == "wsel:yes")
 async def cb_select_yes(event: MessageCallback, context: MemoryContext):
-    await event.answer()
     from bot.storage import delete_item_by_id
 
-    user_id = event.callback.user.user_id
     data = await context.get_data()
+    if data.get("pending_confirm") != "wsel":
+        await _replace_confirm(event, "Удалено")
+        return
+    user_id = event.callback.user.user_id
     selected = sorted(_id_set(data.get("pending_selection")))
+    await context.update_data(pending_confirm=None, pending_selection=None)
+    if not selected:
+        await _replace_confirm(event, "Удалено")
+        return
     removed = []
     for item_id in selected:
         if await delete_item_by_id(user_id=user_id, item_id=item_id):
             removed.append(item_id)
     _purge_stored_photos(user_id, removed)
-    await context.update_data(pending_selection=None)
+    await _replace_confirm(event, "Удалено")
     chat_id = event.message.recipient.chat_id if event.message else None
     if chat_id:
         await _send_max_wardrobe(event.bot, chat_id, await get_items(user_id))

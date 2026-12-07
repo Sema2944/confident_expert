@@ -86,7 +86,7 @@ class AutoPlaceTests(unittest.IsolatedAsyncioTestCase):
             await _process_wardrobe_photo(message, state, "file-1")
         self.assertEqual(added.await_args.kwargs["category"], "top")
         self.assertEqual(renamed.await_args.kwargs["display_name"], "Белая рубашка")
-        self.assertIn("Положил в Верх: Белая рубашка", _texts(message))
+        self.assertIn("Положила в Верх: Белая рубашка", _texts(message))
         button = message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
         self.assertEqual(button.text, "Не туда")
         self.assertEqual(button.callback_data, "wmove:11")
@@ -118,7 +118,7 @@ class AutoPlaceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await _process_wardrobe_photo(message, state, "file-2")
         self.assertEqual(renamed.await_args.kwargs["display_name"], "вещь без названия")
-        self.assertIn("Положил в Низ: вещь без названия", _texts(message))
+        self.assertIn("Положила в Низ: вещь без названия", _texts(message))
 
     async def test_unknown_photo_asks_section_once_then_saves(self) -> None:
         message = _message()
@@ -161,7 +161,7 @@ class AutoPlaceTests(unittest.IsolatedAsyncioTestCase):
         ):
             await place_into_section(callback, state)
         self.assertEqual(added.await_args.kwargs["category"], "shoes")
-        self.assertIn("Положил в Обувь: вещь без названия", _texts(message))
+        self.assertIn("Положила в Обувь: вещь без названия", _texts(message))
 
     async def test_album_is_one_summary(self) -> None:
         message = _message()
@@ -193,7 +193,7 @@ class AutoPlaceTests(unittest.IsolatedAsyncioTestCase):
             await _place_album(message, state, ["a", "b"])
         text = _texts(message)
         self.assertEqual(message.answer.await_count, 1)
-        self.assertIn("Положил 2 вещи:", text)
+        self.assertIn("Положила 2 вещи:", text)
         self.assertIn("1. Верх: Рубашка", text)
         self.assertIn("2. Низ: Джинсы", text)
         buttons = [
@@ -236,7 +236,7 @@ class MoveAndHeadwearTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["primary_color"], "white")
         self.assertEqual(item["season"], "summer")
         self.assertEqual(item["type"], "shirt")
-        self.assertIn("Переложил в Головные уборы", callback.message.answer.await_args.args[0])
+        self.assertIn("Переложила в Головные уборы", callback.message.answer.await_args.args[0])
 
     async def test_headwear_is_saved_visible_and_not_base(self) -> None:
         user_id = 881

@@ -221,7 +221,7 @@ class SaveRecognizedCategoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(add_item.await_args.kwargs["category"], "shoes")
         texts = [call.args[0] for call in message.answer.await_args_list if call.args]
         joined = "\n".join(texts)
-        self.assertIn("Положил в Обувь:", joined)
+        self.assertIn("Положила в Обувь:", joined)
         self.assertNotIn("ankle_boots", joined)
         self.assertNotIn("Всё верно", joined)
         self.assertNotIn("Указать вручную", joined)

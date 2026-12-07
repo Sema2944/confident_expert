@@ -55,6 +55,7 @@ from services.wardrobe_sections import (
     item_display_name,
     placed_message,
     moved_message,
+    _things_word,
     recognized_category,
     section_name,
 )
@@ -512,6 +513,16 @@ _PLACE_CODES = {code for code, _label in PLACE_SECTIONS}
 async def _unparsed(callback: CallbackQuery) -> None:
     if callback.message:
         await callback.message.answer("Не поняла")
+
+
+async def _close_confirm(callback: CallbackQuery, text: str) -> None:
+    """Убирает кнопки «Да/Нет», чтобы старое подтверждение не сработало ещё раз."""
+    if not callback.message:
+        return
+    try:
+        await callback.message.edit_text(text, reply_markup=None)
+    except Exception:
+        logging.exception("Confirm edit failed")
 
 
 def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
@@ -1849,8 +1860,9 @@ async def wardrobe_select_ask(callback: CallbackQuery, state: FSMContext) -> Non
     if not selected:
         await callback.message.answer("Сначала отметь номера.")
         return
+    await state.update_data(pending_confirm="wsel")
     await callback.message.answer(
-        f"Удалить {len(selected)} вещей?",
+        f"Удалить {len(selected)} {_things_word(len(selected))}?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Да", callback_data="wsel:yes"),
             InlineKeyboardButton(text="Нет", callback_data="wsel:no"),
@@ -1863,6 +1875,8 @@ async def wardrobe_select_keep(callback: CallbackQuery, state: FSMContext) -> No
     await _safe_answer(callback)
     if not callback.message:
         return
+    await state.update_data(pending_confirm=None)
+    await _close_confirm(callback, "Хорошо, не удаляю")
     category, page = await _current_board(state)
     await _show_wardrobe_board(
         callback.message, callback.from_user.id, category, page, state, selecting=True,
@@ -1874,26 +1888,35 @@ async def wardrobe_select_delete(callback: CallbackQuery, state: FSMContext) -> 
     await _safe_answer(callback)
     if not callback.message:
         return
+    data = await state.get_data()
+    if data.get("pending_confirm") != "wsel":
+        await _close_confirm(callback, "Удалено")
+        return
     selected = sorted(await _selected_ids(state))
+    await state.update_data(pending_confirm=None, pending_selection=None)
+    if not selected:
+        await _close_confirm(callback, "Удалено")
+        return
     removed: list[int] = []
     for item_id in selected:
         if await delete_item_by_id(user_id=callback.from_user.id, item_id=item_id):
             removed.append(item_id)
     _purge_stored_photos(callback.from_user.id, removed)
-    await state.update_data(pending_selection=None)
-    await callback.message.answer(f"Удалила {len(removed)}.")
+    await _close_confirm(callback, "Удалено")
+    await callback.message.answer(f"Удалила {len(removed)} {_things_word(len(removed))}.")
     category, page = await _current_board(state)
     await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
 
 
 @router.callback_query(F.data == "wclear:ask")
-async def wardrobe_clear_ask(callback: CallbackQuery) -> None:
+async def wardrobe_clear_ask(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_answer(callback)
     if not callback.message:
         return
     total = len(await get_items(callback.from_user.id))
+    await state.update_data(pending_confirm="wclear")
     await callback.message.answer(
-        f"Удалить все {total} вещей?",
+        f"Удалить все {total} {_things_word(total)}?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Да", callback_data="wclear:yes"),
             InlineKeyboardButton(text="Нет", callback_data="wclear:no"),
@@ -1906,6 +1929,8 @@ async def wardrobe_clear_cancel(callback: CallbackQuery, state: FSMContext) -> N
     await _safe_answer(callback)
     if not callback.message:
         return
+    await state.update_data(pending_confirm=None)
+    await _close_confirm(callback, "Хорошо, не удаляю")
     category, page = await _current_board(state)
     await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
 
@@ -1915,9 +1940,19 @@ async def wardrobe_clear_yes(callback: CallbackQuery, state: FSMContext) -> None
     await _safe_answer(callback)
     if not callback.message:
         return
+    data = await state.get_data()
+    if data.get("pending_confirm") != "wclear":
+        await _close_confirm(callback, "Удалено")
+        return
+    await state.update_data(pending_confirm=None, pending_selection=None)
+    items = await get_items(callback.from_user.id)
+    if not items:
+        await _close_confirm(callback, "Удалено")
+        await _render_wardrobe_overview(callback.message, callback.from_user.id, state)
+        return
     removed = await clear_user_items(callback.from_user.id)
     _purge_stored_photos(callback.from_user.id, removed)
-    await state.update_data(pending_selection=None)
+    await _close_confirm(callback, "Удалено")
     await _render_wardrobe_overview(callback.message, callback.from_user.id, state)
 
 

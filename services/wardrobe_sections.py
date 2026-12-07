@@ -45,11 +45,11 @@ def item_display_name(raw: str | None) -> str:
 
 
 def placed_message(category: str, name: str) -> str:
-    return f"Положил в {section_name(category)}: {item_display_name(name)}"
+    return f"Положила в {section_name(category)}: {item_display_name(name)}"
 
 
 def moved_message(category: str) -> str:
-    return f"Переложил в {section_name(category)}"
+    return f"Переложила в {section_name(category)}"
 
 
 def _things_word(count: int) -> str:
@@ -62,7 +62,7 @@ def _things_word(count: int) -> str:
 
 
 def album_message(rows: list[tuple[str, str]]) -> str:
-    lines = [f"Положил {len(rows)} {_things_word(len(rows))}:"]
+    lines = [f"Положила {len(rows)} {_things_word(len(rows))}:"]
     for index, (category, name) in enumerate(rows, start=1):
         lines.append(f"{index}. {section_name(category)}: {item_display_name(name)}")
     return "\n".join(lines)
