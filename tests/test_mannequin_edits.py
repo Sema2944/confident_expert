@@ -2,7 +2,7 @@
 
 import unittest
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from PIL import Image
@@ -10,15 +10,27 @@ from PIL import Image
 from services.outfit_visualization_service import (
     _MANNEQUIN_FRAME,
     _build_mannequin_prompt,
+    _horizontal_collage,
+    _jpeg_max_side,
+    _should_retry_edits_with_collage,
     generate_mannequin_image,
 )
 
+_BFL_SMALL_REFERENCE = (
+    '{"error": {"message": "Black Forest Labs requires input_references of at least 256x256 pixels; '
+    'input_references[2] is 247x320.", "type": "invalid_request_error"}}'
+)
 
-def _png(color: tuple[int, int, int]) -> bytes:
-    image = Image.new("RGB", (12, 8), color)
+
+def _png(color: tuple[int, int, int], size: tuple[int, int] = (12, 8)) -> bytes:
+    image = Image.new("RGB", size, color)
     buf = BytesIO()
     image.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _size(blob: bytes) -> tuple[int, int]:
+    return Image.open(BytesIO(blob)).size
 
 
 def _ok_response() -> httpx.Response:
@@ -149,8 +161,85 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(client.calls), 1)
         self.assertTrue(client.calls[0]["url"].endswith("/images/generations"))
 
+    async def test_empty_description_and_failed_edits_skip_generations(self) -> None:
+        edits_url = "https://api.openai.com/v1/images/edits"
+        client = _Scripted([_error(400, '{"error":{"message":"invalid model"}}', edits_url)])
+        replicate = AsyncMock(return_value=b"replicate")
+        with patch(
+            "services.outfit_visualization_service.settings.replicate_api_token", "r8-test"
+        ), patch(
+            "services.outfit_visualization_service.ai_async_client", return_value=client
+        ), patch(
+            "services.outfit_visualization_service._generate_with_replicate", new=replicate
+        ):
+            for premium in (True, False):
+                image = await generate_mannequin_image("  ", is_premium=premium, references=self.references)
+                self.assertIsNone(image)
+                client.events.append(_error(400, '{"error":{"message":"invalid model"}}', edits_url))
+        self.assertTrue(all(call["url"].endswith("/images/edits") for call in client.calls))
+        replicate.assert_not_awaited()
+
+    async def test_empty_description_without_edits_path_skips_generations(self) -> None:
+        client = _Scripted([_ok_response()])
+        with patch(
+            "services.outfit_visualization_service.settings.image_use_references", False
+        ), patch("services.outfit_visualization_service.ai_async_client", return_value=client):
+            image = await generate_mannequin_image("", is_premium=True, references=self.references)
+        self.assertIsNone(image)
+        self.assertEqual(client.calls, [])
+
+    async def test_input_references_400_retries_with_collage(self) -> None:
+        edits_url = "https://api.openai.com/v1/images/edits"
+        client = _Scripted([_error(400, _BFL_SMALL_REFERENCE, edits_url), _ok_response()])
+        with patch("services.outfit_visualization_service.ai_async_client", return_value=client):
+            image = await generate_mannequin_image("", is_premium=True, references=self.references)
+        self.assertEqual(image, b"hello")
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual([item[0] for item in client.calls[1]["files"]], ["image"])
+
     def test_text_prompt_fills_the_frame_without_color_lock(self) -> None:
         prompt = _build_mannequin_prompt("teal turtleneck")
         self.assertIn(_MANNEQUIN_FRAME, prompt)
         self.assertNotIn("COLOR LOCK", prompt)
         self.assertNotIn("hex", prompt.lower())
+
+
+class ReferencePreparationTests(unittest.TestCase):
+    def test_small_frame_is_upscaled_to_256_keeping_ratio(self) -> None:
+        width, height = _size(_jpeg_max_side(_png((10, 10, 10), (247, 320))))
+        self.assertGreaterEqual(min(width, height), 256)
+        self.assertLessEqual(max(width, height), 1024)
+        self.assertAlmostEqual(width / height, 247 / 320, delta=0.01)
+
+    def test_medium_frame_is_not_enlarged(self) -> None:
+        self.assertEqual(_size(_jpeg_max_side(_png((10, 10, 10), (800, 600)))), (800, 600))
+
+    def test_large_frame_still_fits_1024(self) -> None:
+        width, height = _size(_jpeg_max_side(_png((10, 10, 10), (3000, 2000))))
+        self.assertEqual(max(width, height), 1024)
+        self.assertGreaterEqual(min(width, height), 256)
+
+    def test_collage_of_small_frames_has_min_side_256(self) -> None:
+        frames = [_png((10, 10, 10), (247, 320)), _png((90, 90, 90), (120, 160))]
+        width, height = _size(_horizontal_collage(frames))
+        self.assertGreaterEqual(min(width, height), 256)
+        self.assertLessEqual(max(width, height), 1024)
+
+    def test_long_collage_keeps_width_1024_and_height_256(self) -> None:
+        frames = [_png((10, 10, 10), (1024, 768)) for _ in range(5)]
+        width, height = _size(_horizontal_collage(frames))
+        self.assertLessEqual(width, 1024)
+        self.assertGreaterEqual(height, 256)
+
+
+class CollageRetryConditionTests(unittest.TestCase):
+    def test_reference_errors_retry(self) -> None:
+        self.assertNotIn("image", _BFL_SMALL_REFERENCE.lower())
+        self.assertTrue(_should_retry_edits_with_collage(400, _BFL_SMALL_REFERENCE))
+        self.assertTrue(_should_retry_edits_with_collage(400, '{"error":{"message":"Unknown parameter image[]"}}'))
+
+    def test_other_errors_do_not_retry(self) -> None:
+        self.assertFalse(_should_retry_edits_with_collage(400, '{"error":{"message":"invalid model"}}'))
+        self.assertFalse(_should_retry_edits_with_collage(400, '{"error":{"message":"Billing hard limit has been reached"}}'))
+        self.assertFalse(_should_retry_edits_with_collage(500, _BFL_SMALL_REFERENCE))
+        self.assertFalse(_should_retry_edits_with_collage(429, "image rate limit"))

@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     tg_proxy_url: str | None = None
     # Прокси только для запросов к AI_API_BASE и IMAGE_API_BASE (OpenAI). Пусто: без прокси.
     ai_proxy_url: str | None = None
+    # Секунды на соединение через AI_PROXY_URL: TCP, CONNECT и TLS. Чтение ответа ограничено отдельно.
+    ai_proxy_connect_timeout: float = 15.0
+    # false — запросы к IMAGE_API_BASE идут напрямую, без AI_PROXY_URL. Chat по-прежнему через прокси.
+    image_use_proxy: bool = True
     # Адрес API MAX. platform-api2.max.ru (дефолт maxapi 1.2.x) имеет сертификат Russian Trusted CA.
     max_api_url: str = "https://platform-api.max.ru"
 
@@ -96,6 +100,8 @@ class Settings(BaseSettings):
             self.max_api_url = "https://platform-api.max.ru"
         self.tg_proxy_url = (self.tg_proxy_url or "").strip() or None
         self.ai_proxy_url = (self.ai_proxy_url or "").strip() or None
+        if not self.ai_proxy_connect_timeout or self.ai_proxy_connect_timeout <= 0:
+            self.ai_proxy_connect_timeout = 15.0
         return self
 
     @model_validator(mode="after")

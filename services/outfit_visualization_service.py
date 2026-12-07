@@ -191,7 +191,7 @@ async def _generate_with_openai(prompt: str, max_retries: int = 3) -> bytes | No
 
     for attempt in range(max_retries):
         try:
-            async with ai_async_client(120.0) as client:
+            async with ai_async_client(120.0, kind="image") as client:
                 resp = await client.post(
                     f"{settings.image_api_base.rstrip('/')}/images/generations",
                     headers={"Authorization": f"Bearer {settings.image_api_key}", "Content-Type": "application/json"},
@@ -286,9 +286,26 @@ def _model_uses_reference_edits(model: str) -> bool:
     return "flux" in kind or "gpt-image" in kind
 
 
-def _jpeg_max_side(photo_bytes: bytes, max_side: int = 1024) -> bytes:
-    image = Image.open(BytesIO(photo_bytes)).convert("RGB")
+# BFL отклоняет input_references, у которых меньшая сторона меньше 256 px.
+_MIN_REFERENCE_SIDE = 256
+
+
+def _fit_reference(image: Image.Image, max_side: int = 1024, min_side: int = _MIN_REFERENCE_SIDE) -> Image.Image:
     image.thumbnail((max_side, max_side))
+    width, height = image.size
+    short, long = min(width, height), max(width, height)
+    if 0 < short < min_side:
+        scale = min(min_side / short, max_side / long)
+        size = (
+            min(max_side, max(1, round(width * scale))),
+            min(max_side, max(1, round(height * scale))),
+        )
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    return image
+
+
+def _jpeg_max_side(photo_bytes: bytes, max_side: int = 1024) -> bytes:
+    image = _fit_reference(Image.open(BytesIO(photo_bytes)).convert("RGB"), max_side=max_side)
     buf = BytesIO()
     image.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
@@ -297,9 +314,7 @@ def _jpeg_max_side(photo_bytes: bytes, max_side: int = 1024) -> bytes:
 def _horizontal_collage(photos: list[bytes]) -> bytes:
     frames = []
     for raw in photos:
-        image = Image.open(BytesIO(raw)).convert("RGB")
-        image.thumbnail((1024, 1024))
-        frames.append(image)
+        frames.append(_fit_reference(Image.open(BytesIO(raw)).convert("RGB")))
     height = max(frame.height for frame in frames)
     width = sum(frame.width for frame in frames)
     canvas = Image.new("RGB", (max(width, 1), max(height, 1)), (255, 255, 255))
@@ -308,9 +323,34 @@ def _horizontal_collage(photos: list[bytes]) -> bytes:
         canvas.paste(frame, (x, (height - frame.height) // 2))
         x += frame.width
     canvas.thumbnail((1024, 1024))
+    if canvas.height < _MIN_REFERENCE_SIDE:
+        # Длинная лента после уменьшения ниже 256 px: добираем высоту белыми полями, ширина остаётся ≤ 1024.
+        padded = Image.new("RGB", (canvas.width, _MIN_REFERENCE_SIDE), (255, 255, 255))
+        padded.paste(canvas, (0, (_MIN_REFERENCE_SIDE - canvas.height) // 2))
+        canvas = padded
     buf = BytesIO()
     canvas.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
+
+
+_COLLAGE_RETRY_MARKERS = (
+    "image",
+    "input_reference",
+    "reference",
+    "pixels",
+    "too small",
+    "dimension",
+    "file format",
+    "unsupported format",
+)
+
+
+def _should_retry_edits_with_collage(status: int, text: str) -> bool:
+    """400 про сами референсы (число, размер, формат) — пробуем один коллаж. Прочие 400 — нет."""
+    if status != 400:
+        return False
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _COLLAGE_RETRY_MARKERS)
 
 
 def _edit_fields(model: str, prompt: str) -> dict[str, str]:
@@ -358,7 +398,7 @@ async def _post_edit(client, fields: dict[str, str], files: list[tuple]) -> byte
 
 
 async def _edit_with_openai(prompt: str, reference_images: list[bytes]) -> bytes | None:
-    """POST images/edits. Несколько image[]; при 400 про image — один коллаж."""
+    """POST images/edits. Несколько image[]; при 400 про референсы — один коллаж."""
     if not settings.image_api_key or not reference_images:
         return None
     jpegs = []
@@ -372,15 +412,15 @@ async def _edit_with_openai(prompt: str, reference_images: list[bytes]) -> bytes
     fields = _edit_fields(settings.image_model, prompt)
     many = [("image[]", (f"garment-{index}.jpg", blob, "image/jpeg")) for index, blob in enumerate(jpegs)]
     try:
-        async with ai_async_client(120.0) as client:
+        async with ai_async_client(120.0, kind="image") as client:
             try:
                 return await _post_edit(client, fields, many)
             except httpx.HTTPStatusError as exc:
                 text = (exc.response.text or "")
-                if exc.response.status_code != 400 or "image" not in text.lower():
+                if not _should_retry_edits_with_collage(exc.response.status_code, text):
                     logger.error("OpenAI images/edits failed: %s", text[:500])
                     return None
-                logger.info("images/edits rejected multiple image files, retrying with one collage")
+                logger.info("images/edits rejected references (%s), retrying with one collage", text[:200])
                 try:
                     collage = _horizontal_collage(jpegs)
                 except Exception:
@@ -402,9 +442,13 @@ async def generate_mannequin_image(
     is_premium: bool = False,
     references: list[tuple[str, bytes]] | None = None,
 ) -> bytes | None:
-    """Шаг 2: сначала images/edits по фото, иначе прежняя текстовая генерация."""
+    """Шаг 2: сначала images/edits по фото, иначе текстовая генерация по vision-описанию.
+
+    Без описания текстовую генерацию не запускаем: модель нарисует одежду «из головы».
+    """
     refs = list(references or [])
-    if not (description or "").strip() and not refs:
+    has_description = bool((description or "").strip())
+    if not has_description and not refs:
         return None
 
     kind = (settings.image_model or "").lower()
@@ -415,7 +459,13 @@ async def generate_mannequin_image(
         )
         if edited:
             return edited
+        if not has_description:
+            logger.info("mannequin edits returned nothing and vision description is empty, skipping generations")
+            return None
         logger.info("mannequin edits returned nothing, falling back to generations")
+    elif not has_description:
+        logger.info("mannequin vision description is empty, skipping generations")
+        return None
 
     prompt = _build_mannequin_prompt(description)
     if is_premium:
