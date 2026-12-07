@@ -114,3 +114,25 @@ def neutral_outfit_text(items: list[dict], why: str) -> str:
     names = [labels[0]] + [label[:1].lower() + label[1:] for label in labels[1:]]
     joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " и " + names[-1]
     return f"{joined}.\n{why}".strip() if why else f"{joined}."
+
+
+# Старые формулировки звучат как упрёк к уже показанному образу.
+_BLAME_MARKERS = (
+    "слишком разного",
+    "не хватает",
+    "слабее обычного",
+    "лишняя для",
+    "перегружают",
+    "спорят между",
+    "сливаются",
+    "не совпадает с поводом",
+)
+
+
+def caption_without_blame(items: list[dict], text: str, issues: list[str] | None = None) -> str:
+    """Нейтральное описание и мягкий совет. Упрёк заменяется советом, что добавить или заменить."""
+    raw = (text or "").strip()
+    advice = " ".join(part.strip() for part in (issues or []) if part and part.strip())
+    if not raw or any(marker in raw.lower() for marker in _BLAME_MARKERS):
+        return neutral_outfit_text(items, advice)
+    return raw

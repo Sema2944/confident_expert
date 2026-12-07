@@ -370,7 +370,7 @@ def _color_component(
         value = 0.72
     else:
         value = 0.22
-        issues.append("Два разных ярких акцента спорят между собой.")
+        issues.append("Оставь один яркий акцент, второй замени на спокойный цвет.")
     if len(vivid) == 1:
         accent = next(iter(vivid))
         slots = [_slot(item) for item in items if _family_of(item) == accent]
@@ -379,7 +379,7 @@ def _color_component(
     prints = [item for item in items if _noticeable_print(item)]
     if len(prints) >= 2:
         value *= 0.65
-        issues.append("Два крупных принта перегружают образ.")
+        issues.append("Оставь один крупный принт, второй замени на однотонную вещь.")
     return value
 
 
@@ -406,9 +406,9 @@ def _formality_component(items: list[dict], occasion: str, rules: dict, issues: 
     extra_spread = max(0, spread - int(rules["formality"]["max_spread"]))
     penalty = 0.18 * worst_distance + 0.28 * extra_spread
     if extra_spread:
-        issues.append("Вещи слишком разного уровня формальности.")
+        issues.append("Сблизь вещи по случаю: замени более строгую или более свободную.")
     elif worst_distance >= 1:
-        issues.append("Формальность не совпадает с поводом.")
+        issues.append("Для этого повода лучше чуть ближе по настроению: замени одну вещь.")
     return max(0.05, 1.0 - penalty)
 
 
@@ -424,7 +424,7 @@ def _silhouette_component(slots: dict[str, list[dict]], issues: list[str]) -> fl
     if not top_volume or top_volume == "unknown" or not bottom_volume or bottom_volume == "unknown":
         return 1.0
     if top_volume in _BIG_VOLUME and bottom_volume in _BIG_VOLUME:
-        issues.append("Объёмный верх и объёмный низ одновременно.")
+        issues.append("Объёмный верх лучше сочетать с более прямым низом.")
         return 0.15
     if (top_volume in _BIG_VOLUME and bottom_volume in _SMALL_VOLUME) or (
         top_volume in _SMALL_VOLUME and bottom_volume in _BIG_VOLUME | {"regular"}
@@ -438,10 +438,10 @@ def _season_component(items: list[dict], season: str, issues: list[str]) -> floa
     if season == "winter":
         if has_outer:
             return 1.0
-        issues.append("Зимой не хватает верхней одежды.")
+        issues.append("Добавь верхнюю одежду на зиму — пальто, куртку или пуховик.")
         return 0.45
     if season == "summer" and any(_heavy_outerwear(item) for item in items):
-        issues.append("Тяжёлая верхняя одежда лишняя для лета.")
+        issues.append("Для лета замени тяжёлую верхнюю одежду на что-то легче.")
         return 0.2
     return 1.0
 
@@ -457,7 +457,7 @@ def _texture_component(items: list[dict], issues: list[str]) -> float:
     shiny = sum(1 for material in materials if material in _SHINY)
     rough = sum(1 for material in materials if material in _ROUGH_KNIT)
     if shiny >= 2 or rough >= 2:
-        issues.append("Две одинаковые фактуры сливаются.")
+        issues.append("Добавь другую фактуру, чтобы вещи не сливались.")
         return 0.25
     if len(set(materials)) >= 2:
         return 1.0

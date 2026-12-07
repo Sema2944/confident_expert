@@ -447,12 +447,14 @@ def _build_why_text(
     issues: list[str] | None = None,
 ) -> str:
     """Объяснение стилиста или замечания оценки. Цвета показываем по-русски."""
-    if why:
-        lines = [why]
+    if why or issues:
+        from services.outfit_text_check import caption_without_blame
+
+        lines = [why] if why else []
         for issue in issues or []:
-            if issue and issue not in why:
+            if issue and issue not in (why or ""):
                 lines.append(issue)
-        return "\n\n".join(lines[:4])
+        return caption_without_blame(list(items_details.values()), "\n\n".join(lines[:4]), issues)
 
     colors = []
     for details in items_details.values():

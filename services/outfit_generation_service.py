@@ -11,6 +11,7 @@ from services.outfit_text_check import (
     is_cold_weak_piece,
     is_sleeveless,
     is_unrecognized,
+    caption_without_blame,
     neutral_outfit_text,
     text_matches_items,
     uses_formal_address,
@@ -841,7 +842,7 @@ class OutfitService:
                 continue
             why = explain_score(scored)
             low = float(scored.score) < show_threshold()
-            description = f"Сочетание слабее обычного.\n{why}" if low else why
+            description = neutral_outfit_text(chosen, why)
             garments = [
                 brief
                 for brief in (
@@ -1002,9 +1003,7 @@ class OutfitService:
                 tip = ""
             if tip:
                 text = f"{text}\n\n{tip}".strip()
-            if outfit.low_score:
-                text = f"Сочетание слабее обычного.\n{text}"
-            outfit.description = text
+            outfit.description = caption_without_blame(outfit.pieces, text, outfit.issues)
             outfit.why = why
             outfit.styling_tip = tip
             selected.append(outfit)
