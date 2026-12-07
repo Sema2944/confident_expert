@@ -5,10 +5,13 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from bot.routers import outfits as outfits_router
-from services.outfit_generation_service import OutfitResult, OutfitService
+from bot.routers.outfits import begin_outfit_delivery, end_outfit_delivery
+from services.outfit_generation_service import OutfitResult, OutfitService, winter_office_needs_gap
 from services.outfit_text_check import (
-    WINTER_LAYER_NOTE,
+    WINTER_OFFICE_GAP,
     is_cold_weak_piece,
+    is_strap_or_tank,
+    neutral_outfit_text,
     text_matches_items,
     uses_formal_address,
 )
@@ -100,6 +103,74 @@ class TextCheckTests(unittest.TestCase):
         self.assertTrue(is_cold_weak_piece({"display_name": "Платье на бретелях", "type": "dress"}))
         self.assertTrue(is_cold_weak_piece({"type": "blouse", "season": "summer"}))
         self.assertFalse(is_cold_weak_piece({"type": "sweater", "season": "winter"}))
+        self.assertTrue(is_strap_or_tank({"display_name": "тёмно-зелёный сарафан на бретелях", "type": "dress"}))
+        self.assertFalse(is_strap_or_tank({"type": "blouse", "season": "summer"}))
+
+    def test_skirt_word_needs_skirt_in_the_name(self) -> None:
+        sweater = _piece(
+            1, "bottom", "dots", type="skirt", display_name="свитер в горошек", primary_color="blue",
+        )
+        self.assertFalse(text_matches_items("Синяя юбка и обувь.", [sweater]))
+        self.assertTrue(text_matches_items("Свитер в горошек хорошо сидит.", [sweater]))
+
+    def test_fallback_uses_display_names_and_skips_missing_shoes(self) -> None:
+        items = [
+            _piece(1, "top", "stripe", type="shirt", display_name="Полосатая рубашка", primary_color="beige"),
+            _piece(2, "bottom", "dots", type="skirt", display_name="свитер в горошек", primary_color="blue"),
+            _piece(3, "top", "beige", type="shirt", display_name="бежевая рубашка", primary_color="beige"),
+        ]
+        text = neutral_outfit_text(items, "Зимой не хватает верхней одежды.")
+        lowered = text.lower()
+        self.assertIn("полосатая рубашка", lowered)
+        self.assertIn("свитер в горошек", lowered)
+        self.assertIn("бежевая рубашка", lowered)
+        self.assertNotIn("юбк", lowered)
+        self.assertNotIn("обув", lowered)
+        self.assertNotRegex(lowered, r"(^|[,\s])верх([,\s.]|$)")
+        self.assertNotRegex(lowered, r"(^|[,\s])низ([,\s.]|$)")
+
+    def test_slot_names_are_not_the_fallback(self) -> None:
+        items = [
+            {"category": "top", "type": "unknown", "display_name": None},
+            {"category": "bottom", "type": "unknown", "display_name": None},
+            {"category": "shoes", "type": "unknown", "display_name": None},
+        ]
+        text = neutral_outfit_text(items, "Зимой не хватает верхней одежды.")
+        self.assertEqual(text, "Зимой не хватает верхней одежды.")
+
+
+class _SkirtNameClient:
+    """Модель называет свитер юбкой и добавляет обувь, которой в образе нет."""
+
+    def __init__(self) -> None:
+        self.body: dict | None = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def post(self, url, headers=None, json=None):
+        self.body = json
+        return self
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        user = self.body["messages"][1]["content"]
+        candidates = json.loads(user.split("Candidates:\n", 1)[1])
+        rows = [
+            {
+                "candidate_id": candidate["candidate_id"],
+                "title_ru": "Образ",
+                "why_ru": "Синяя юбка и обувь.",
+                "styling_tip_ru": "Добавь обувь.",
+            }
+            for candidate in candidates
+        ]
+        return {"choices": [{"message": {"content": json.dumps({"outfits": rows}, ensure_ascii=False)}}]}
 
 
 class StylistTextMatchTests(unittest.IsolatedAsyncioTestCase):
@@ -126,6 +197,24 @@ class StylistTextMatchTests(unittest.IsolatedAsyncioTestCase):
         prompt = client.body["messages"][0]["content"]
         self.assertIn("на «ты»", prompt)
         self.assertIn("never mention garments that are not in its pieces", prompt)
+
+    async def test_skirt_description_is_not_shown_for_a_named_sweater(self) -> None:
+        items = [
+            _piece(1, "top", "stripe", type="shirt", display_name="Полосатая рубашка", primary_color="beige"),
+            _piece(2, "bottom", "dots", type="skirt", display_name="свитер в горошек", primary_color="blue"),
+            _piece(3, "top", "beige", type="shirt", display_name="бежевая рубашка", primary_color="beige"),
+        ]
+        client = _SkirtNameClient()
+        with patch("services.outfit_generation_service.settings.ai_api_key", "test-key"), patch(
+            "services.outfit_generation_service.ai_async_client", return_value=client,
+        ):
+            result = await OutfitService().generate_outfits(items, "casual", "all", 2)
+        self.assertTrue(result)
+        for outfit in result:
+            lowered = outfit.description.lower()
+            self.assertNotIn("юбк", lowered)
+            self.assertNotIn("обув", lowered)
+            self.assertIn("свитер в горошек", lowered)
 
     async def test_text_source_items_equal_collage_items(self) -> None:
         items = [
@@ -200,13 +289,44 @@ class WinterOfficeSeasonTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.assertTrue(all(outfit.items.get("top") != ["tank"] for outfit in result))
 
-    async def test_small_wardrobe_keeps_tank_top_with_honest_note(self) -> None:
+    async def test_winter_office_omits_tank_even_without_replacement(self) -> None:
         items = [item for item in self._wardrobe() if item["id"] != 2]
         with patch("services.outfit_generation_service.settings.ai_api_key", ""):
             result = await OutfitService().generate_outfits(items, "work_office", "winter", 3)
+        self.assertEqual(result, [])
+        self.assertTrue(winter_office_needs_gap(items, "work_office", "winter"))
+        self.assertIn("свитер, брюки или жакет", WINTER_OFFICE_GAP)
+
+    async def test_winter_office_omits_strap_dress_without_replacement(self) -> None:
+        items = [
+            _piece(1, "onepiece", "sarafan", type="dress", display_name="тёмно-зелёный сарафан на бретелях"),
+            _piece(2, "shoes", "loafers", type="loafers"),
+        ]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            result = await OutfitService().generate_outfits(items, "work_office", "winter", 3)
+        self.assertEqual(result, [])
+        self.assertFalse(any(
+            "sarafan" in file_ids
+            for outfit in result
+            for file_ids in outfit.items.values()
+        ))
+
+    async def test_other_occasion_still_uses_tank_in_small_wardrobe(self) -> None:
+        items = [item for item in self._wardrobe() if item["id"] != 2]
+        with patch("services.outfit_generation_service.settings.ai_api_key", ""):
+            result = await OutfitService().generate_outfits(items, "casual", "all", 3)
         self.assertTrue(result)
-        self.assertEqual(result[0].items.get("top"), ["tank"])
-        self.assertIn(WINTER_LAYER_NOTE, result[0].description)
+        self.assertTrue(any(outfit.items.get("top") == ["tank"] for outfit in result))
+        self.assertFalse(winter_office_needs_gap(items, "casual", "all"))
+
+
+class RepeatedClickTests(unittest.IsolatedAsyncioTestCase):
+    async def test_second_click_waits_out_the_first(self) -> None:
+        self.assertTrue(await begin_outfit_delivery(5295688341))
+        self.assertFalse(await begin_outfit_delivery(5295688341))
+        await end_outfit_delivery(5295688341)
+        self.assertTrue(await begin_outfit_delivery(5295688341))
+        await end_outfit_delivery(5295688341)
 
 
 if __name__ == "__main__":

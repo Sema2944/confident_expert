@@ -9,6 +9,7 @@ from services.ai_http import ai_async_client
 from services.outfit_text_check import (
     WINTER_LAYER_NOTE,
     is_cold_weak_piece,
+    is_strap_or_tank,
     neutral_outfit_text,
     text_matches_items,
     uses_formal_address,
@@ -383,25 +384,28 @@ def _needs_winter_layer(pieces: list[dict]) -> bool:
     )
 
 
-def _drop_cold_weak_pieces(grouped: dict[str, list[dict]], keep: dict | None) -> None:
-    """Зима и офис: майки и летние вещи не идут основой, если есть чем заменить. Выбранную базу не трогаем."""
-    keep_id = keep.get("id") if keep else None
+def winter_office_needs_gap(items: list[dict], occasion: str, season: str) -> bool:
+    """Зимний офис не собирается без маек и бретелей: честный текст вместо пустого подбора."""
+    if season != "winter" or occasion not in _OFFICE_OCCASIONS:
+        return False
+    usable = [item for item in items if not is_strap_or_tank(item)]
+    tops = [item for item in usable if effective_category(item) == "top"]
+    dresses = [item for item in usable if effective_category(item) == "onepiece"]
+    bottoms = [
+        item for item in usable
+        if effective_category(item) == "bottom" and not is_office_forbidden_bottom(item)
+    ]
+    return not (bool(dresses) or bool(tops and bottoms))
 
-    def _stays(item: dict) -> bool:
-        return not is_cold_weak_piece(item) or (keep_id is not None and item.get("id") == keep_id)
 
-    tops = grouped.get("top") or []
-    has_warm_top = any(not is_cold_weak_piece(item) for item in tops)
-    if has_warm_top:
-        grouped["top"] = [item for item in tops if _stays(item)]
-    dresses = grouped.get("onepiece") or []
-    has_warm_dress = any(not is_cold_weak_piece(item) for item in dresses)
-    if dresses and (has_warm_dress or (has_warm_top and grouped.get("bottom"))):
-        kept = [item for item in dresses if _stays(item)]
+def _drop_strap_pieces(grouped: dict[str, list[dict]]) -> None:
+    """Зима и офис: майки и вещи на бретелях не ставим ни в одну ячейку, даже без замены."""
+    for key in list(grouped):
+        kept = [item for item in grouped[key] if not is_strap_or_tank(item)]
         if kept:
-            grouped["onepiece"] = kept
+            grouped[key] = kept
         else:
-            grouped.pop("onepiece", None)
+            grouped.pop(key, None)
 
 
 def _head(items: list[dict], limit: int) -> list[dict]:
@@ -482,6 +486,9 @@ class OutfitService:
         file_id = self._preferred_file_id(item)
         if file_id:
             brief["item_id"] = file_id
+        display_name = str(item.get("display_name") or "").strip()
+        if display_name and display_name.lower() not in {"unknown", "none", "null", "-"}:
+            brief["display_name"] = display_name
         for source, name in (
             ("type", "type"),
             ("primary_color", "color"),
@@ -760,16 +767,22 @@ class OutfitService:
     ) -> list[tuple]:
         """Перебор сочетаний вокруг базы. Hard reject отбрасывается. Сезон входит в score_outfit."""
         filtered = _filter_items_for_context(items, occasion, season)
+        office_winter = season == "winter" and occasion in _OFFICE_OCCASIONS
         if base_item is not None and base_item not in filtered and not base_is_auto:
-            filtered.append(base_item)
+            if not (office_winter and is_strap_or_tank(base_item)):
+                filtered.append(base_item)
+        if office_winter:
+            filtered = [item for item in filtered if not is_strap_or_tank(item)]
         grouped: dict[str, list[dict]] = {}
         for item in filtered:
             category = effective_category(item)
             if category:
                 grouped.setdefault(category, []).append(item)
-        if season == "winter" and occasion in _OFFICE_OCCASIONS:
-            _drop_cold_weak_pieces(grouped, keep=None if base_is_auto else base_item)
+        if office_winter:
+            _drop_strap_pieces(grouped)
         combo_item = None if base_is_auto else base_item
+        if office_winter and combo_item is not None and is_strap_or_tank(combo_item):
+            combo_item = None
         base_category = effective_category(combo_item) if combo_item else None
         by_core: dict[frozenset[str], tuple] = {}
         for top, bottom, dress, shoe, outerwear, accessory in _iter_slot_combos(
@@ -1050,10 +1063,11 @@ class OutfitService:
         context = occasion or "casual"
         candidates = list(items)
         if season == "winter" and occasion in _OFFICE_OCCASIONS:
-            warm = [
+            candidates = [
                 item for item in candidates
-                if effective_category(item) in priority and not is_cold_weak_piece(item)
+                if effective_category(item) in priority and not is_strap_or_tank(item)
             ]
+            warm = [item for item in candidates if not is_cold_weak_piece(item)]
             if warm:
                 candidates = warm
         for item in candidates:
@@ -1099,9 +1113,15 @@ class OutfitService:
         pool = [row[1] for row in ranked]
         if pool:
             return await self._finalize_outfits(pool, occasion, season, count)
+        if season == "winter" and occasion in _OFFICE_OCCASIONS and winter_office_needs_gap(
+            items, occasion, season,
+        ):
+            return []
         if settings.ai_api_key:
             try:
                 filtered = _filter_items_for_context(items, occasion, season)
+                if season == "winter" and occasion in _OFFICE_OCCASIONS:
+                    filtered = [item for item in filtered if not is_strap_or_tank(item)]
                 ai_results = await self._generate_outfits_with_ai(
                     filtered,
                     occasion,

@@ -7,6 +7,7 @@ Return STRICT JSON only:
 why_ru is 1-2 sentences in Russian about color, silhouette and the occasion.
 styling_tip_ru is one concrete detail in Russian.
 In title_ru, why_ru and styling_tip_ru describe only the pieces of that candidate; never mention garments that are not in its pieces.
+If a piece has display_name, that name is the garment. Do not call it by a conflicting type or slot (a piece named свитер is not a юбка; do not say обувь unless a piece name is footwear).
 Address the user informally in Russian (на «ты»: «добавь», «твой»), never «вы».
 Pick exactly the requested count of different candidates when that many exist.
 
@@ -14,7 +15,7 @@ USER:
 Occasion: {occasion}
 Season: {season}
 Count: {count}
-Each piece lists slot, item_id, and when known: type, color, formality, fit_volume, material.
+Each piece lists slot, item_id, display_name when known, and when known: type, color, formality, fit_volume, material. Describe display_name, not the slot name.
 There are no photos.
 Candidates:
 {candidates_json}

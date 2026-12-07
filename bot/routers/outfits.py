@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import random
 
@@ -33,7 +34,9 @@ from services.outfit_generation_service import (
     is_office_forbidden_bottom,
     is_shoe_item,
     outfit_requirement_messages,
+    winter_office_needs_gap,
 )
+from services.outfit_text_check import WINTER_OFFICE_GAP
 from services.outfit_service import OutfitImageService
 from services.outfit_visualization_service import describe_items_for_mannequin, generate_mannequin_image
 from services.stylist_rules import explain_score, score_outfit, show_threshold, suggest_one_swap
@@ -43,6 +46,22 @@ from bot.utils.translate import is_ascii_name, translate_color, translate_item_t
 
 router = Router()
 outfit_service = OutfitService()
+_outfit_busy: set[int] = set()
+_outfit_busy_lock = asyncio.Lock()
+
+
+async def begin_outfit_delivery(user_id: int) -> bool:
+    """Пока подбор этого пользователя идёт, второе такое же нажатие не запускает ещё один."""
+    async with _outfit_busy_lock:
+        if user_id in _outfit_busy:
+            return False
+        _outfit_busy.add(user_id)
+        return True
+
+
+async def end_outfit_delivery(user_id: int) -> None:
+    async with _outfit_busy_lock:
+        _outfit_busy.discard(user_id)
 outfit_image_service = OutfitImageService()
 image_service = ImageService()
 
@@ -244,10 +263,13 @@ async def _generate_and_show_outfit(
     )
 
     if not outfits:
-        lines = list(blockers)
-        if shoes_note:
-            lines.append(shoes_note)
-        await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
+        if winter_office_needs_gap(items, occasion_code, season):
+            await message.answer(WINTER_OFFICE_GAP, reply_markup=menu_keyboard())
+        else:
+            lines = list(blockers)
+            if shoes_note:
+                lines.append(shoes_note)
+            await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
         await state.set_state(BotStates.menu)
         return
 
@@ -1034,6 +1056,27 @@ async def _generate_and_show_multi_outfits(
     """Generate 3 outfits around base and display them."""
     # Trial gating. Из callback передают callback.from_user.id: message.from_user там — бот.
     user_id = _actor_id(message, user_id)
+    if not await begin_outfit_delivery(user_id):
+        return
+    try:
+        await _generate_and_show_multi_outfits_body(
+            message, state, occasion, season, base_item_id, items, base_item, user_id, base_is_auto,
+        )
+    finally:
+        await end_outfit_delivery(user_id)
+
+
+async def _generate_and_show_multi_outfits_body(
+    message: Message,
+    state: FSMContext,
+    occasion: str,
+    season: str,
+    base_item_id: int,
+    items: list[dict],
+    base_item: dict,
+    user_id: int,
+    base_is_auto: bool = False,
+) -> None:
     await get_or_create_user(user_id)
     allowed, reason = await can_generate_outfit(user_id)
     if not allowed:
@@ -1063,10 +1106,13 @@ async def _generate_and_show_multi_outfits(
     )
 
     if not outfits:
-        lines = list(blockers)
-        if shoes_note:
-            lines.append(shoes_note)
-        await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
+        if winter_office_needs_gap(items, occasion, season):
+            await message.answer(WINTER_OFFICE_GAP, reply_markup=menu_keyboard())
+        else:
+            lines = list(blockers)
+            if shoes_note:
+                lines.append(shoes_note)
+            await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
         await state.set_state(BotStates.menu)
         return
 
@@ -1078,7 +1124,13 @@ async def _generate_and_show_multi_outfits(
     )
     from bot.utils.translate import item_label
     base_label = item_label(base_item)
-    if base_label:
+    base_file = base_item.get("processed_file_id") or base_item.get("telegram_file_id")
+    base_used = bool(base_file) and any(
+        base_file in file_ids
+        for outfit in outfits
+        for file_ids in outfit.items.values()
+    )
+    if base_label and base_used:
         await message.answer(f"{base_cat_emoji} Базовая вещь: {base_label}")
 
     # Store outfits in state for later pick
@@ -1223,7 +1275,10 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
 
     base_item = outfit_service.pick_base_item(filtered_items, season, occasion=occasion)
     if not base_item:
-        await callback.message.answer("Не удалось выбрать базовую вещь.", reply_markup=menu_keyboard())
+        if winter_office_needs_gap(filtered_items, occasion, season):
+            await callback.message.answer(WINTER_OFFICE_GAP, reply_markup=menu_keyboard())
+        else:
+            await callback.message.answer("Не удалось выбрать базовую вещь.", reply_markup=menu_keyboard())
         return
 
     await _generate_and_show_multi_outfits(
