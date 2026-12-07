@@ -96,14 +96,8 @@ def build_affiliate_link(store_key: str, query: str) -> str | None:
     # if settings.admitad_api_token:
     #     ...
 
-    # FALLBACK: обычный поиск (без партнёрки), работает без ключей
-    if store_key == "lamoda":
-        return f"https://www.lamoda.ru/search?q={q}"
-    if store_key == "wildberries":
-        return f"https://www.wildberries.ru/catalog/0/search.aspx?search={q}"
-    if store_key == "ozon":
-        return f"https://www.ozon.ru/search/?text={q}"
-    return None
+    # FALLBACK: обычный поиск (без партнёрки), тот же адрес, что уходит в Admitad.
+    return direct_url
 
 
 def build_search_results(search_data: dict) -> list[dict[str, str]]:
