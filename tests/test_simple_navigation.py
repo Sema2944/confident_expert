@@ -178,6 +178,9 @@ class StartAndCityTests(unittest.IsolatedAsyncioTestCase):
         state = _State(pending_base_item_id=None)
         detect = AsyncMock(return_value=("summer", "жарко"))
         with patch("bot.routers.outfits.is_location_confirmed", new=AsyncMock(return_value=False)), patch(
+            "bot.routers.outfits.get_or_create_user",
+            new=AsyncMock(return_value={"user_id": 5}),
+        ), patch(
             "services.weather_service.detect_season_for_user",
             new=detect,
         ):

@@ -966,6 +966,7 @@ _SEASON_CODES = set(SEASONS.values())
 
 async def pause_for_city(message: Message, state: FSMContext, user_id: int, pending: dict) -> bool:
     """True — вопрос о городе уже на экране, подбор ещё не начат."""
+    await get_or_create_user(user_id)
     if await is_location_confirmed(user_id):
         return False
     await state.set_state(BotStates.setting_city)

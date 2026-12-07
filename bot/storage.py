@@ -1038,6 +1038,9 @@ async def get_user_location(user_id: int) -> tuple[str, float | None, float | No
 
 
 async def set_user_location(user_id: int, city: str, lat: float | None = None, lon: float | None = None) -> None:
+    from services.subscription_service import get_or_create_user
+
+    await get_or_create_user(user_id)
     async with _connect() as db:
         await db.execute(
             f"UPDATE user_profiles SET city = {_ph(1)}, lat = {_ph(2)}, lon = {_ph(3)}, "
