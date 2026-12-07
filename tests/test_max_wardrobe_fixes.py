@@ -287,6 +287,34 @@ class MaxItemCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback["attachments"], [keyboard])
 
 
+    async def test_save_runs_cutout_and_keeps_reply_if_it_fails(self) -> None:
+        from services.ai_analyze_service import ItemAnalysis
+        from bot_max.handlers.wardrobe import _save_max_item
+
+        analysis = ItemAnalysis(type="shirt", display_name="Рубашка", photo_quality="good")
+        cutout = AsyncMock(side_effect=RuntimeError("cutout down"))
+        with patch("bot_max.handlers.wardrobe.add_item", new=AsyncMock(return_value=15)), patch(
+            "bot_max.handlers.wardrobe.update_item_metadata", new=AsyncMock(),
+        ), patch(
+            "bot_max.handlers.wardrobe.update_display_name", new=AsyncMock(),
+        ), patch(
+            "services.s3_storage_service.s3_service",
+        ) as s3, patch(
+            "services.cutout_service.ensure_cutout", new=cutout,
+        ):
+            s3.enabled = False
+            text, _keyboard = await _save_max_item(
+                user_id=self.user_id,
+                category="top",
+                analysis=analysis,
+                file_token="max:photo",
+                photo_bytes=b"raw-photo",
+                photo_url="https://example.test/photo",
+            )
+        self.assertIn("Положила в Верх: Рубашка", text)
+        cutout.assert_awaited_once_with(self.user_id, 15, b"raw-photo")
+
+
 class MaxBoardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

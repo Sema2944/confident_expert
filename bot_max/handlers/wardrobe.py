@@ -330,6 +330,12 @@ async def _save_max_item(
                 await update_photo_url(user_id, item_id, real_url)
     except Exception:
         logger.exception("MAX photo upload failed")
+    if photo_bytes:
+        try:
+            from services.cutout_service import ensure_cutout
+            await ensure_cutout(user_id, item_id, photo_bytes)
+        except Exception:
+            logger.exception("MAX cutout failed")
     return placed_message(category, name), misplace_keyboard(item_id)
 
 
