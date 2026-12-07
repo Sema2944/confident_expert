@@ -1,3 +1,4 @@
+import functools
 import logging
 import random
 
@@ -33,8 +34,10 @@ from services.outfit_generation_service import (
     is_office_forbidden_bottom,
     is_shoe_item,
     outfit_requirement_messages,
+    winter_office,
 )
 from services.outfit_service import OutfitImageService
+from services.outfit_text_check import WINTER_OFFICE_FEW_WARM
 from services.outfit_visualization_service import describe_items_for_mannequin, generate_mannequin_image
 from services.stylist_rules import explain_score, score_outfit, show_threshold, suggest_one_swap
 from services.visual_search_service import STORES, build_affiliate_link
@@ -89,6 +92,30 @@ COMPLIMENTS = [
     "Этот вариант выглядит собранно и уверенно.",
     "Сдержанно, но стильно.",
 ]
+
+
+_MULTI_BUSY: set[int] = set()
+
+
+def _single_flight(handler):
+    """Повторное нажатие, пока идёт подбор трёх образов, не запускает второй подбор."""
+
+    @functools.wraps(handler)
+    async def wrapper(callback: CallbackQuery, state: FSMContext) -> None:
+        user_id = callback.from_user.id
+        if user_id in _MULTI_BUSY:
+            try:
+                await callback.answer("Уже подбираю, подожди немного")
+            except Exception:
+                pass
+            return
+        _MULTI_BUSY.add(user_id)
+        try:
+            await handler(callback, state)
+        finally:
+            _MULTI_BUSY.discard(user_id)
+
+    return wrapper
 
 
 def _actor_id(message: Message, user_id: int | None = None) -> int:
@@ -245,6 +272,8 @@ async def _generate_and_show_outfit(
 
     if not outfits:
         lines = list(blockers)
+        if winter_office(occasion_code, season):
+            lines.append(WINTER_OFFICE_FEW_WARM)
         if shoes_note:
             lines.append(shoes_note)
         await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
@@ -1064,6 +1093,8 @@ async def _generate_and_show_multi_outfits(
 
     if not outfits:
         lines = list(blockers)
+        if winter_office(occasion, season):
+            lines.append(WINTER_OFFICE_FEW_WARM)
         if shoes_note:
             lines.append(shoes_note)
         await message.answer("\n".join(lines) or ADD_TOP_MESSAGE, reply_markup=menu_keyboard())
@@ -1129,12 +1160,16 @@ async def _generate_and_show_multi_outfits(
     )
 
     if len(outfits) < 3:
-        await message.answer(f"Показано {len(outfits)} из 3 — добавь больше вещей для разнообразия.")
+        if winter_office(occasion, season):
+            await message.answer(f"Показано {len(outfits)} из 3. {WINTER_OFFICE_FEW_WARM}")
+        else:
+            await message.answer(f"Показано {len(outfits)} из 3 — добавь больше вещей для разнообразия.")
     if shoes_note:
         await message.answer(shoes_note)
 
 
 @router.callback_query(F.data.startswith("base:item:"))
+@_single_flight
 async def base_item_selected(callback: CallbackQuery, state: FSMContext) -> None:
     try:
         await callback.answer()
@@ -1189,6 +1224,7 @@ async def base_item_selected(callback: CallbackQuery, state: FSMContext) -> None
 
 
 @router.callback_query(F.data.startswith("base:auto:"))
+@_single_flight
 async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None:
     try:
         await callback.answer()

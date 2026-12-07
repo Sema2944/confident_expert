@@ -44,6 +44,7 @@ _FORMAL_ADDRESS = re.compile(
 )
 
 WINTER_LAYER_NOTE = "Зимой поверх нужен тёплый верх — свитер, жакет или пальто."
+WINTER_OFFICE_FEW_WARM = "Для зимнего офиса в гардеробе мало тёплых вещей — добавь свитер, брюки или жакет."
 
 
 def _stem_pattern(stem: str) -> str:
@@ -66,7 +67,15 @@ def _item_text(item: dict) -> str:
 
 
 def item_kinds(item: dict) -> set[str]:
-    return mentioned_kinds(_item_text(item))
+    """Вид вещи по названию, а если в нём вид не назван — по типу. Категория не в счёт."""
+    by_name = mentioned_kinds(str(item.get("display_name") or ""))
+    return by_name or mentioned_kinds(translate_item_type(str(item.get("type") or "")))
+
+
+def is_unrecognized(item: dict) -> bool:
+    """Ни названия, ни типа: по категории не понять, что на фото."""
+    raw_type = str(item.get("type") or "").strip().lower()
+    return not str(item.get("display_name") or "").strip() and raw_type in {"", "unknown", "none", "null"}
 
 
 def text_matches_items(text: str, items: list[dict]) -> bool:
@@ -81,10 +90,8 @@ def uses_formal_address(text: str) -> bool:
     return bool(_FORMAL_ADDRESS.search(text or ""))
 
 
-def is_cold_weak_piece(item: dict) -> bool:
-    """Летняя вещь или без рукавов: зимой не годится как основа образа."""
-    if str(item.get("season") or "").strip().lower() == "summer":
-        return True
+def is_sleeveless(item: dict) -> bool:
+    """Майка, топ или платье на бретелях, сарафан."""
     raw_type = str(item.get("type") or "").strip().lower()
     if any(word in raw_type for word in _SLEEVELESS_EN):
         return True
@@ -92,11 +99,18 @@ def is_cold_weak_piece(item: dict) -> bool:
     return any(word in ru for word in _SLEEVELESS_RU)
 
 
+def is_cold_weak_piece(item: dict) -> bool:
+    """Летняя вещь или без рукавов: зимой не годится как основа образа."""
+    if str(item.get("season") or "").strip().lower() == "summer":
+        return True
+    return is_sleeveless(item)
+
+
 def neutral_outfit_text(items: list[dict], why: str) -> str:
-    """Короткий текст только из реальных вещей образа."""
-    labels = [label for label in (item_label(item) for item in items) if label]
+    """Короткий текст из названий реальных вещей. Вещь без названия не подменяется категорией."""
+    labels = [label for label in (item_label({**item, "category": None}) for item in items) if label]
     if not labels:
-        return why
+        return why or "Образ из твоих вещей."
     names = [labels[0]] + [label[:1].lower() + label[1:] for label in labels[1:]]
     joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " и " + names[-1]
     return f"{joined}.\n{why}".strip() if why else f"{joined}."

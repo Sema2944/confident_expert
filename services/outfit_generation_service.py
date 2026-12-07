@@ -9,6 +9,8 @@ from services.ai_http import ai_async_client
 from services.outfit_text_check import (
     WINTER_LAYER_NOTE,
     is_cold_weak_piece,
+    is_sleeveless,
+    is_unrecognized,
     neutral_outfit_text,
     text_matches_items,
     uses_formal_address,
@@ -383,12 +385,32 @@ def _needs_winter_layer(pieces: list[dict]) -> bool:
     )
 
 
+def winter_office(occasion: str | None, season: str | None) -> bool:
+    return season == "winter" and occasion in _OFFICE_OCCASIONS
+
+
+def _same_id(item: dict, keep: dict | None) -> bool:
+    return keep is not None and keep.get("id") is not None and item.get("id") == keep.get("id")
+
+
+def _drop_unrecognized_pieces(grouped: dict[str, list[dict]], keep: dict | None) -> None:
+    """Вещь без названия и типа берём, только если в её категории нет распознанных."""
+    for category, group in list(grouped.items()):
+        if any(not is_unrecognized(item) for item in group):
+            grouped[category] = [item for item in group if not is_unrecognized(item) or _same_id(item, keep)]
+
+
 def _drop_cold_weak_pieces(grouped: dict[str, list[dict]], keep: dict | None) -> None:
-    """Зима и офис: майки и летние вещи не идут основой, если есть чем заменить. Выбранную базу не трогаем."""
-    keep_id = keep.get("id") if keep else None
+    """Зима и офис: вещи на бретелях не берём совсем, летние — если есть чем заменить."""
+    for category in ("top", "onepiece"):
+        kept = [item for item in grouped.get(category) or [] if not is_sleeveless(item)]
+        if kept:
+            grouped[category] = kept
+        else:
+            grouped.pop(category, None)
 
     def _stays(item: dict) -> bool:
-        return not is_cold_weak_piece(item) or (keep_id is not None and item.get("id") == keep_id)
+        return not is_cold_weak_piece(item) or _same_id(item, keep)
 
     tops = grouped.get("top") or []
     has_warm_top = any(not is_cold_weak_piece(item) for item in tops)
@@ -767,8 +789,10 @@ class OutfitService:
             category = effective_category(item)
             if category:
                 grouped.setdefault(category, []).append(item)
-        if season == "winter" and occasion in _OFFICE_OCCASIONS:
-            _drop_cold_weak_pieces(grouped, keep=None if base_is_auto else base_item)
+        keep = None if base_is_auto else base_item
+        _drop_unrecognized_pieces(grouped, keep)
+        if winter_office(occasion, season):
+            _drop_cold_weak_pieces(grouped, keep)
         combo_item = None if base_is_auto else base_item
         base_category = effective_category(combo_item) if combo_item else None
         by_core: dict[frozenset[str], tuple] = {}
@@ -1026,6 +1050,8 @@ class OutfitService:
         base_category = effective_category(base_item)
         if not base_category or base_category == "shoes":
             return []
+        if winter_office(occasion, season) and is_sleeveless(base_item):
+            return []
         liked, recent = await self._feedback_sets(user_id)
         ranked = self._ranked_outfit_candidates(
             items,
@@ -1048,12 +1074,13 @@ class OutfitService:
         best_item = None
         best_key: tuple[float, int] | None = None
         context = occasion or "casual"
-        candidates = list(items)
-        if season == "winter" and occasion in _OFFICE_OCCASIONS:
-            warm = [
-                item for item in candidates
-                if effective_category(item) in priority and not is_cold_weak_piece(item)
-            ]
+        candidates = [item for item in items if effective_category(item) in priority]
+        recognized = [item for item in candidates if not is_unrecognized(item)]
+        if recognized:
+            candidates = recognized
+        if winter_office(occasion, season):
+            candidates = [item for item in candidates if not is_sleeveless(item)]
+            warm = [item for item in candidates if not is_cold_weak_piece(item)]
             if warm:
                 candidates = warm
         for item in candidates:
@@ -1102,6 +1129,8 @@ class OutfitService:
         if settings.ai_api_key:
             try:
                 filtered = _filter_items_for_context(items, occasion, season)
+                if winter_office(occasion, season):
+                    filtered = [item for item in filtered if not is_sleeveless(item)]
                 ai_results = await self._generate_outfits_with_ai(
                     filtered,
                     occasion,
