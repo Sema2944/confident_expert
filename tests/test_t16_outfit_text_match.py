@@ -200,13 +200,15 @@ class WinterOfficeSeasonTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.assertTrue(all(outfit.items.get("top") != ["tank"] for outfit in result))
 
-    async def test_small_wardrobe_keeps_tank_top_with_honest_note(self) -> None:
+    async def test_small_wardrobe_no_tank_top_for_winter_office(self) -> None:
         items = [item for item in self._wardrobe() if item["id"] != 2]
         with patch("services.outfit_generation_service.settings.ai_api_key", ""):
-            result = await OutfitService().generate_outfits(items, "work_office", "winter", 3)
-        self.assertTrue(result)
-        self.assertEqual(result[0].items.get("top"), ["tank"])
-        self.assertIn(WINTER_LAYER_NOTE, result[0].description)
+            office = await OutfitService().generate_outfits(items, "work_office", "winter", 3)
+            walk = await OutfitService().generate_outfits(items, "walk", "winter", 3)
+        self.assertEqual(office, [])
+        self.assertTrue(walk)
+        self.assertEqual(walk[0].items.get("top"), ["tank"])
+        self.assertIn(WINTER_LAYER_NOTE, walk[0].description)
 
 
 if __name__ == "__main__":
