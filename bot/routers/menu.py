@@ -20,6 +20,27 @@ from services.weather_service import CITY_COORDS
 
 router = Router()
 
+# Ключи текущего сценария. Погоду и последний образ кнопка меню не трогает.
+_SCENARIO_EXACT = {"capsule_items_ids"}
+_SCENARIO_PREFIXES = ("pending_", "upload_", "editing_")
+
+
+async def clear_scenario_state(state: FSMContext) -> None:
+    """Убрать данные шага. last_weather_date, multi_outfits и last_outfit_* остаются."""
+    data = await state.get_data()
+    kept = {
+        key: value
+        for key, value in data.items()
+        if key not in _SCENARIO_EXACT and not key.startswith(_SCENARIO_PREFIXES)
+    }
+    setter = getattr(state, "set_data", None)
+    if setter is not None:
+        await setter(kept)
+        return
+    drop = {key: None for key in data if key not in kept}
+    if drop:
+        await state.update_data(**drop)
+
 
 async def show_fresh_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
@@ -30,7 +51,8 @@ async def show_fresh_menu(message: Message, state: FSMContext) -> None:
 async def run_main_menu_action(message: Message, state: FSMContext) -> None:
     """Кнопка главного меню выходит из текущего шага и сразу делает своё действие."""
     text = (message.text or "").strip()
-    await state.clear()
+    await clear_scenario_state(state)
+    await state.set_state(BotStates.menu)
     if text == "✨ Собрать образ":
         from bot.routers.outfits import request_outfit
         await request_outfit(message, state)
@@ -91,7 +113,7 @@ async def legacy_menu_button(message: Message, state: FSMContext) -> None:
 
 @router.message(
     F.text.in_(STALE_REPLY_TEXTS),
-    ~StateFilter(BotStates.upload_category, BotStates.request_occasion, BotStates.request_season),
+    ~StateFilter(BotStates.upload_category, BotStates.request_occasion),
 )
 async def stale_reply_button(message: Message, state: FSMContext) -> None:
     await show_fresh_menu(message, state)

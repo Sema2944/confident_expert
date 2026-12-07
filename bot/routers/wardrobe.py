@@ -19,7 +19,7 @@ from bot.keyboards import (
     after_upload_keyboard, category_keyboard, menu_keyboard, photo_upload_keyboard,
     wardrobe_view_keyboard, confirm_ai_keyboard, manual_category_keyboard,
     subcategory_keyboard, color_keyboard, season_inline_keyboard, formality_keyboard,
-    wardrobe_filter_keyboard, capsule_list_keyboard, capsule_detail_keyboard,
+    capsule_list_keyboard, capsule_detail_keyboard,
     capsule_add_item_keyboard, capsule_item_keyboard, after_upload_capsule_keyboard,
 )
 from config.settings import settings
@@ -27,6 +27,7 @@ from bot.storage import (
     add_item,
     add_item_to_capsule,
     delete_capsule,
+    clear_user_items,
     delete_item_by_id,
     get_capsule_by_id,
     get_capsule_items,
@@ -37,6 +38,7 @@ from bot.storage import (
     get_wardrobe_stats,
     remove_item_from_capsule,
     update_display_name,
+    update_item_category,
     update_item_metadata,
     update_item_price,
     update_photo_url,
@@ -44,7 +46,18 @@ from bot.storage import (
 )
 from bot.states import BotStates
 from config.categories import CATEGORY_LABELS_RU, apply_recognized_category, normalize_category
-from services.ai_analyze_service import AIAnalyzeService, build_russian_item_summary
+from services.ai_analyze_service import AIAnalyzeService, analysis_to_metadata, build_russian_item_summary
+from services.wardrobe_sections import (
+    DEFAULT_ITEM_NAME,
+    PLACE_SECTIONS,
+    WARDROBE_FILTERS,
+    album_message,
+    item_display_name,
+    placed_message,
+    moved_message,
+    recognized_category,
+    section_name,
+)
 from services.wardrobe_analysis_service import analyze_wardrobe_gaps, analyze_wardrobe_gaps_with_actions
 from services.visual_search_service import build_affiliate_link
 from bot.utils.retry import safe_answer_photo
@@ -132,33 +145,7 @@ async def _flush_album(key: str) -> None:
     bucket = _album_batches.pop(key, None)
     if not bucket:
         return
-    message = bucket["message"]
-    state = bucket["state"]
-    file_ids = list(bucket["ids"])
-    data = await state.get_data()
-    category = data.get("category")
-    if not category:
-        pending = list(data.get("pending_album_file_ids") or [])
-        single = data.get("pending_photo_file_id")
-        if single and single not in pending:
-            pending.append(single)
-        for file_id in file_ids:
-            if file_id not in pending:
-                pending.append(file_id)
-        await state.update_data(pending_album_file_ids=pending, pending_photo_file_id=None)
-        await state.set_state(BotStates.upload_category)
-        await message.answer(
-            "Фото получила. Выбери категорию — добавлю каждое фото отдельной вещью.",
-            reply_markup=category_keyboard(),
-        )
-        return
-    for file_id in file_ids:
-        await _process_wardrobe_photo(message, state, file_id, album=True)
-    await state.set_state(BotStates.upload_photos)
-    await message.answer(
-        f"Добавила {len(file_ids)} фото в выбранную категорию. Можно прислать ещё.",
-        reply_markup=photo_upload_keyboard(),
-    )
+    await _place_album(bucket["message"], bucket["state"], list(bucket["ids"]))
 
 
 class WardrobeRenamePending(Filter):
@@ -304,7 +291,7 @@ def _item_title(item: dict[str, str | int | None]) -> str:
             return titled
     if color:
         return translate_color(color) or color
-    return "вещь без названия"
+    return DEFAULT_ITEM_NAME
 
 
 _SEASON_SHORT_RU = {
@@ -426,7 +413,7 @@ _CAT_SHORT = {
     "top": "Верх", "bottom": "Низ", "outerwear": "Верхняя",
     "shoes": "Обувь", "accessories": "Аксессуары", "onepiece": "Цельный",
 }
-_WARDROBE_PAGE_SIZE = 5
+_WARDROBE_PAGE_SIZE = 12
 
 
 def _wardrobe_categories_keyboard(cat_counts: dict[str, int]) -> InlineKeyboardMarkup:
@@ -507,103 +494,220 @@ def _item_detail_keyboard(item_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-async def _render_wardrobe_overview(message: Message, user_id: int) -> None:
-    """Показать статистику гардероба + кнопки категорий (без фото)."""
-    items = await get_items(user_id)
-    if not items:
-        await message.answer("Гардероб пока пуст. Нажмите '📸 Добавить вещь' и добавьте вещи.")
+def _board_code(category: str | None) -> str:
+    return category or "all"
+
+
+def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
+    """Стереть фото и вырезку. Ошибка S3 не должна срывать ответ пользователю."""
+    try:
+        from services.s3_storage_service import s3_service
+    except Exception:
+        logging.exception("S3 service import failed")
         return
-
-    stats = await get_wardrobe_stats(user_id)
-    total = stats["total_items"]
-    w = "вещь" if total % 10 == 1 and total % 100 != 11 else (
-        "вещи" if 2 <= total % 10 <= 4 and not 12 <= total % 100 <= 14 else "вещей"
-    )
-
-    lines = [f"👗 Твой гардероб ({total} {w})", ""]
-
-    cat_counts: dict[str, int] = {}
-    if stats["categories"]:
-        for cat, info in stats["categories"].items():
-            cnt = info["count"]
-            cat_counts[cat] = cnt
-            emoji = _CAT_EMOJI.get(cat, "📦")
-            label = _CAT_SHORT.get(cat, cat)
-            lines.append(f"{emoji} {label}: {cnt} шт.")
-
-    lines.append("")
-    lines.append("Выбери категорию чтобы посмотреть вещи:")
-
-    await message.answer(
-        "\n".join(lines),
-        reply_markup=_wardrobe_categories_keyboard(cat_counts),
-    )
+    for item_id in item_ids:
+        try:
+            s3_service.delete_photo(user_id, int(item_id))
+        except Exception:
+            logging.exception("S3 delete photo failed item=%s", item_id)
+        try:
+            s3_service.delete_cutout(user_id, int(item_id))
+        except Exception:
+            logging.exception("S3 delete cutout failed item=%s", item_id)
 
 
-async def _render_wardrobe_page(message: Message, user_id: int, category: str | None, page: int) -> None:
-    """Показать страницу вещей (текст, без фото)."""
-    items = await get_items(user_id)
-    if category:
-        items = [i for i in items if i.get("category") == category]
+def _tile_photo(user_id: int, item_id: int) -> bytes | None:
+    try:
+        from services.s3_storage_service import s3_service
+        if not s3_service.enabled:
+            return None
+        return s3_service.get_photo(user_id, item_id)
+    except Exception:
+        logging.exception("Wardrobe tile photo failed item=%s", item_id)
+        return None
 
-    total = len(items)
-    if not items:
-        label = CATEGORY_LABELS_RU.get(category, category) if category else "Все вещи"
-        await message.answer(f"{label}: пусто")
-        return
 
-    total_pages = (total + _WARDROBE_PAGE_SIZE - 1) // _WARDROBE_PAGE_SIZE
-    start = page * _WARDROBE_PAGE_SIZE
-    page_items = items[start:start + _WARDROBE_PAGE_SIZE]
-
-    if category:
-        emoji = _CAT_EMOJI.get(category, "📦")
-        label = CATEGORY_LABELS_RU.get(category, category)
-        header = f"{emoji} {label} ({total} вещей) — стр. {page + 1}/{total_pages}"
-    else:
-        header = f"📊 Все вещи ({total}) — стр. {page + 1}/{total_pages}"
-
-    lines = [header, ""]
-    for i, item in enumerate(page_items, start=start + 1):
-        item_id = item.get("id")
-        line = _item_line(i, item)
-        lines.append(line)
-        # Add inline button to view item detail
-        lines.append(f"   → /item_{item_id}")
-
-    # Item buttons for quick access
-    item_buttons: list[list[InlineKeyboardButton]] = []
-    for item in page_items:
+def wardrobe_board_keyboard(
+    *,
+    category: str | None,
+    page: int,
+    page_count: int,
+    page_items: list[dict],
+    selecting: bool,
+    selected_ids: set[int],
+) -> InlineKeyboardMarkup:
+    """Разделы, номера, листание, выбор и очистка. Все callback имеют обработчик."""
+    code = _board_code(category)
+    filters = [
+        InlineKeyboardButton(
+            text=label if code != key else f"• {label}",
+            callback_data=f"wboard:{key}:0",
+        )
+        for key, label in WARDROBE_FILTERS
+    ]
+    rows: list[list[InlineKeyboardButton]] = [filters[:4], filters[4:]]
+    number_row: list[InlineKeyboardButton] = []
+    for offset, item in enumerate(page_items, start=1):
+        number = page * _WARDROBE_PAGE_SIZE + offset
         item_id = int(item["id"])
-        title = _item_title(item)
-        item_buttons.append([
-            InlineKeyboardButton(
-                text=f"📋 {title[:30]}",
+        if selecting:
+            mark = "✅ " if item_id in selected_ids else ""
+            button = InlineKeyboardButton(
+                text=f"{mark}{number}",
+                callback_data=f"wsel:toggle:{item_id}",
+            )
+        else:
+            button = InlineKeyboardButton(
+                text=str(number),
                 callback_data=f"wardrobe:item:{item_id}",
             )
+        number_row.append(button)
+        if len(number_row) == 4:
+            rows.append(number_row)
+            number_row = []
+    if number_row:
+        rows.append(number_row)
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="Назад", callback_data=f"wboard:{code}:{page - 1}"))
+    if page < page_count - 1:
+        nav.append(InlineKeyboardButton(text="Дальше", callback_data=f"wboard:{code}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    if selecting:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"Удалить выбранные ({len(selected_ids)})",
+                callback_data="wsel:ask",
+            )
         ])
+        rows.append([InlineKeyboardButton(text="Отмена", callback_data="wsel:cancel")])
+    else:
+        rows.append([
+            InlineKeyboardButton(text="Выбрать несколько", callback_data=f"wsel:start:{code}:{page}")
+        ])
+    rows.append([InlineKeyboardButton(text="Очистить весь гардероб", callback_data="wclear:ask")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-    nav_kb = _wardrobe_page_keyboard(category, page, total)
-    # Merge item buttons + nav buttons
-    all_buttons = item_buttons + nav_kb.inline_keyboard
-    kb = InlineKeyboardMarkup(inline_keyboard=all_buttons)
 
-    await message.answer("\n".join(lines), reply_markup=kb)
+def _board_caption(page_items: list[dict], page: int) -> str:
+    lines = []
+    for offset, item in enumerate(page_items, start=1):
+        number = page * _WARDROBE_PAGE_SIZE + offset
+        lines.append(f"{number}. {_item_title(item)}")
+    return "\n".join(lines)
+
+
+async def _selected_ids(state: FSMContext | None) -> set[int]:
+    if state is None:
+        return set()
+    data = await state.get_data()
+    return {int(item_id) for item_id in (data.get("pending_selection") or [])}
+
+
+async def _show_wardrobe_board(
+    message: Message,
+    user_id: int,
+    category: str | None,
+    page: int,
+    state: FSMContext | None = None,
+    *,
+    selecting: bool = False,
+) -> None:
+    items = await get_items(user_id)
+    if category:
+        items = [item for item in items if item.get("category") == category]
+    if not items and not category:
+        await message.answer(
+            "Гардероб пуст.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Добавить вещь", callback_data="action:upload")],
+            ]),
+        )
+        return
+    if not items:
+        await message.answer(
+            f"{section_name(category)}: пусто",
+            reply_markup=wardrobe_board_keyboard(
+                category=category,
+                page=0,
+                page_count=1,
+                page_items=[],
+                selecting=False,
+                selected_ids=set(),
+            ),
+        )
+        return
+
+    page_count = max(1, (len(items) + _WARDROBE_PAGE_SIZE - 1) // _WARDROBE_PAGE_SIZE)
+    page = min(max(page, 0), page_count - 1)
+    start = page * _WARDROBE_PAGE_SIZE
+    page_items = items[start:start + _WARDROBE_PAGE_SIZE]
+    selected = await _selected_ids(state) if selecting else set()
+    if state is not None:
+        await state.update_data(pending_board_view={"category": _board_code(category), "page": page})
+        if not selecting:
+            await state.update_data(pending_selection=None)
+    caption = _board_caption(page_items, page)
+    keyboard = wardrobe_board_keyboard(
+        category=category,
+        page=page,
+        page_count=page_count,
+        page_items=page_items,
+        selecting=selecting,
+        selected_ids=selected,
+    )
+    tiles = [
+        (page * _WARDROBE_PAGE_SIZE + offset, _tile_photo(user_id, int(item["id"])))
+        for offset, item in enumerate(page_items, start=1)
+    ]
+    try:
+        from services.wardrobe_board import render_numbered_collage
+
+        photo = render_numbered_collage(tiles)
+        await safe_answer_photo(
+            message,
+            photo=BufferedInputFile(photo, filename="wardrobe.jpg"),
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    except Exception:
+        logging.exception("Wardrobe collage failed, sending the list")
+        await message.answer(caption, reply_markup=keyboard)
+
+
+async def _render_wardrobe_overview(message: Message, user_id: int, state: FSMContext | None = None) -> None:
+    """Коллаж всего гардероба. Пустой шкаф — текст и кнопка, без картинки."""
+    await _show_wardrobe_board(message, user_id, None, 0, state, selecting=False)
+
+
+async def _render_wardrobe_page(
+    message: Message,
+    user_id: int,
+    category: str | None,
+    page: int,
+    state: FSMContext | None = None,
+) -> None:
+    await _show_wardrobe_board(message, user_id, category, page, state, selecting=False)
+
+
+async def _current_board(state: FSMContext) -> tuple[str | None, int]:
+    data = await state.get_data()
+    view = data.get("pending_board_view") or {}
+    code = str(view.get("category") or "all")
+    page = int(view.get("page") or 0)
+    category = None if code == "all" else code
+    return category, page
 
 
 @router.message(F.photo, StateFilter(None, BotStates.menu, BotStates.setting_city))
 async def photo_without_category(message: Message, state: FSMContext) -> None:
-    """Фото сразу после /start или из меню: сначала спрашиваем категорию."""
+    """Фото из меню сразу раскладывается, без вопроса про категорию."""
     file_id = message.photo[-1].file_id
     if _album_group_id(message):
         await _enqueue_album_photo(message, state, file_id)
         return
-    await state.update_data(pending_photo_file_id=file_id)
-    await state.set_state(BotStates.upload_category)
-    await message.answer(
-        "Фото получила. Выбери категорию этой вещи — и я добавлю её в гардероб.",
-        reply_markup=category_keyboard(),
-    )
+    await _process_wardrobe_photo(message, state, file_id)
 
 
 @router.message(BotStates.upload_category, F.photo)
@@ -612,17 +716,17 @@ async def photo_while_choosing_category(message: Message, state: FSMContext) -> 
     if _album_group_id(message):
         await _enqueue_album_photo(message, state, file_id)
         return
-    await state.update_data(pending_photo_file_id=file_id)
-    await message.answer(
-        "Фото обновила. Теперь выбери категорию кнопкой ниже.",
-        reply_markup=category_keyboard(),
-    )
+    await _process_wardrobe_photo(message, state, file_id)
 
 
 @router.message(F.text == "📸 Загрузить гардероб")
 async def upload_start(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.upload_category)
-    await message.answer("Выберите категорию:", reply_markup=category_keyboard())
+    await state.set_state(BotStates.upload_photos)
+    await state.update_data(category=None, pending_photo_file_id=None, pending_album_file_ids=None)
+    await message.answer(
+        "Пришли фото вещи — я сам положу её в шкаф.",
+        reply_markup=menu_keyboard(),
+    )
 
 
 @router.message(F.text.in_({"📥 Загрузить", "Загрузить", "📥 Добавить вещь", "📸 Добавить вещь"}))
@@ -691,75 +795,170 @@ async def upload_photo(message: Message, state: FSMContext) -> None:
     await _process_wardrobe_photo(message, state, file_id)
 
 
-async def _process_wardrobe_photo(
+_ANALYSIS_FIELDS = (
+    "type", "display_name", "primary_color", "secondary_color", "pattern",
+    "season", "formality", "gender_hint", "photo_quality",
+    "fit_volume", "length", "material", "lightness", "saturation",
+    "color_temperature", "pattern_scale", "formality_level", "shoe_style",
+)
+
+
+def _section_keyboard(callback_prefix: str) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(text=label, callback_data=f"{callback_prefix}:{code}")
+        for code, label in PLACE_SECTIONS
+    ]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _misplace_keyboard(item_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Не туда", callback_data=f"wmove:{item_id}")]
+    ])
+
+
+def _album_misplace_keyboard(placed: list[dict]) -> InlineKeyboardMarkup:
+    row: list[InlineKeyboardButton] = []
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, item in enumerate(placed, start=1):
+        row.append(InlineKeyboardButton(
+            text=f"Не туда {index}",
+            callback_data=f"wmove:{item['id']}",
+        ))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _analysis_payload(analysis) -> dict:
+    return {field: getattr(analysis, field, None) for field in _ANALYSIS_FIELDS}
+
+
+def _analysis_from_payload(payload: dict):
+    from services.ai_analyze_service import ItemAnalysis
+
+    analysis = ItemAnalysis()
+    for field in _ANALYSIS_FIELDS:
+        setattr(analysis, field, payload.get(field))
+    return analysis
+
+
+def _category_for_analysis(chosen: str | None, analysis) -> str | None:
+    if getattr(analysis, "photo_quality", None) == "unclear":
+        return None
+    detected = recognized_category(getattr(analysis, "type", None))
+    if chosen and detected:
+        category, _notice = apply_recognized_category(chosen, getattr(analysis, "type", None))
+        return category or detected
+    return detected
+
+
+async def _maybe_first_outfit_hint(message: Message, state: FSMContext, user_id: int) -> None:
+    """Одна короткая строка, один раз, когда уже есть верх и низ."""
+    data = await state.get_data()
+    if data.get("first_outfit_hint_shown"):
+        return
+    items = await get_items(user_id)
+    categories = {item.get("category") for item in items}
+    if len(items) >= 2 and "top" in categories and "bottom" in categories:
+        await state.update_data(first_outfit_hint_shown=True)
+        await message.answer("Можно собрать первый образ: кнопка «✨ Собрать образ».")
+
+
+async def _store_new_item(user_id: int, file_id: str, category: str, analysis, image_bytes: bytes) -> tuple[int, str]:
+    name = item_display_name(getattr(analysis, "display_name", None))
+    item_id = await add_item(
+        user_id=user_id,
+        category=category,
+        telegram_file_id=file_id,
+        item_type=getattr(analysis, "type", None),
+        primary_color=getattr(analysis, "primary_color", None),
+        secondary_color=getattr(analysis, "secondary_color", None),
+        pattern=getattr(analysis, "pattern", None),
+        season=getattr(analysis, "season", None),
+        formality=getattr(analysis, "formality", None),
+        gender_hint=getattr(analysis, "gender_hint", None),
+        display_name=name,
+    )
+    await update_item_metadata(
+        user_id=user_id,
+        item_id=item_id,
+        metadata=analysis_to_metadata(analysis),
+    )
+    await update_display_name(user_id=user_id, item_id=item_id, display_name=name)
+    if image_bytes:
+        await _persist_item_photo(user_id, item_id, image_bytes)
+    return item_id, name
+
+
+async def _announce_saved(message: Message, state: FSMContext, placed: list[dict], user_id: int) -> None:
+    if not placed:
+        await state.set_state(BotStates.menu)
+        return
+    if len(placed) == 1:
+        one = placed[0]
+        text = placed_message(str(one["category"]), str(one["name"]))
+        markup = _misplace_keyboard(int(one["id"]))
+    else:
+        text = album_message([(str(item["category"]), str(item["name"])) for item in placed])
+        markup = _album_misplace_keyboard(placed)
+    await message.answer(text, reply_markup=markup)
+    await _maybe_first_outfit_hint(message, state, user_id)
+    await state.set_state(BotStates.menu)
+
+
+async def _ask_section(
     message: Message,
     state: FSMContext,
-    file_id: str,
-    album: bool = False,
+    pending: dict,
+    placed: list[dict] | None = None,
 ) -> None:
-    data = await state.get_data()
-    category = data.get("category")
-    if not category:
-        await state.set_state(BotStates.upload_category)
-        await state.update_data(pending_photo_file_id=file_id)
-        await message.answer(
-            "Сначала выберите категорию вещи.",
-            reply_markup=category_keyboard(),
-        )
-        return
+    await state.update_data(pending_place=pending, pending_album_placed=placed or None)
+    await message.answer("Куда положить?", reply_markup=_section_keyboard("wplace"))
+    await state.set_state(BotStates.upload_photos)
 
-    image_bytes = b""
 
+async def _download_photo_bytes(message: Message, file_id: str) -> bytes:
     try:
         telegram_file = await message.bot.get_file(file_id)
         image_stream = BytesIO()
         await message.bot.download(telegram_file, destination=image_stream)
-        image_bytes = image_stream.getvalue()
+        return image_stream.getvalue()
     except Exception:
         logging.exception("Failed to download photo from Telegram")
-        await message.answer("❌ Не удалось загрузить фото. Попробуй ещё раз.")
-        return
+        return b""
 
-    analyzer = AIAnalyzeService()
-    analysis = await analyzer.analyze(image_bytes=image_bytes)
 
-    # Photo quality gate
-    if analysis.photo_quality == "unclear":
-        await message.answer(
-            "🤔 Не удалось понять что на фото. Попробуй:\n"
-            "- Сфоткать только одну вещь\n"
-            "- Разложить ровно на полу\n"
-            "- При хорошем освещении",
-            reply_markup=photo_upload_keyboard(),
-        )
-        return
+async def _autoplace_photo(
+    message: Message,
+    state: FSMContext,
+    file_id: str,
+    *,
+    silent: bool,
+) -> dict:
+    data = await state.get_data()
+    image_bytes = await _download_photo_bytes(message, file_id)
+    if not image_bytes:
+        if not silent:
+            await message.answer(
+                "❌ Не удалось загрузить фото. Попробуй ещё раз.",
+                reply_markup=menu_keyboard(),
+            )
+        return {"status": "error"}
 
-    ai_success = any(
-        value and value != "unknown"
-        for value in [
-            analysis.type,
-            analysis.primary_color,
-            analysis.secondary_color,
-            analysis.pattern,
-            analysis.season,
-            analysis.formality,
-            analysis.gender_hint,
-        ]
-    )
+    analysis = await AIAnalyzeService().analyze(image_bytes=image_bytes)
+    category = _category_for_analysis(data.get("category"), analysis)
+    payload = _analysis_payload(analysis)
 
-    # Сохраняем file_id для дальнейшего использования
-    await state.update_data(manual_file_id=file_id, manual_ai_category=category)
-
-    category_notice = None
-    if ai_success:
-        category, category_notice = apply_recognized_category(category, analysis.type)
-        await state.update_data(category=category, manual_ai_category=category)
-
-    if ai_success:
+    if category:
         from bot.utils.item_similarity import find_similar_item
         from bot.utils.translate import format_colored_item_name
 
-        if not (await state.get_data()).get("duplicate_confirmed"):
+        if not data.get("duplicate_confirmed"):
             existing = await get_items(message.from_user.id)
             match = find_similar_item(existing, {
                 "category": category,
@@ -771,30 +970,12 @@ async def _process_wardrobe_photo(
                 title = format_colored_item_name(
                     str(match.get("primary_color") or ""),
                     str(match.get("display_name") or match.get("type") or "вещь"),
-                )
+                ) or "вещь"
                 await state.update_data(pending_duplicate={
                     "kind": "ai",
                     "file_id": file_id,
                     "category": category,
-                    "category_notice": category_notice,
-                    "type": analysis.type,
-                    "display_name": analysis.display_name,
-                    "primary_color": analysis.primary_color,
-                    "secondary_color": analysis.secondary_color,
-                    "pattern": analysis.pattern,
-                    "season": analysis.season,
-                    "formality": analysis.formality,
-                    "gender_hint": analysis.gender_hint,
-                    "photo_quality": analysis.photo_quality,
-                    "fit_volume": analysis.fit_volume,
-                    "length": analysis.length,
-                    "material": analysis.material,
-                    "lightness": analysis.lightness,
-                    "saturation": analysis.saturation,
-                    "color_temperature": analysis.color_temperature,
-                    "pattern_scale": analysis.pattern_scale,
-                    "formality_level": analysis.formality_level,
-                    "shoe_style": analysis.shoe_style,
+                    **payload,
                 })
                 await message.answer(
                     f"Похоже, такая вещь уже есть: «{title}». Добавить ещё одну?",
@@ -803,92 +984,152 @@ async def _process_wardrobe_photo(
                         InlineKeyboardButton(text="Не добавлять", callback_data="dup:skip"),
                     ]]),
                 )
-                return
+                return {"status": "duplicate"}
         await state.update_data(duplicate_confirmed=False, pending_duplicate=None)
-        # AI успешно распознал — сохраняем предварительно и предлагаем подтвердить
-        item_id = await add_item(
-            user_id=message.from_user.id,
-            category=category,
-            telegram_file_id=file_id,
+        item_id, name = await _store_new_item(
+            message.from_user.id, file_id, category, analysis, image_bytes,
         )
-        from services.ai_analyze_service import analysis_to_metadata
+        placed = {"id": item_id, "category": category, "name": name}
+        if not silent:
+            await _announce_saved(message, state, [placed], message.from_user.id)
+        return {"status": "saved", "placed": placed}
 
-        await update_item_metadata(
-            user_id=message.from_user.id,
-            item_id=item_id,
-            metadata=analysis_to_metadata(analysis),
-        )
-        if analysis.display_name:
-            await update_display_name(
-                user_id=message.from_user.id,
-                item_id=item_id,
-                display_name=analysis.display_name,
+    pending = {"file_id": file_id, "analysis": payload}
+    if not silent:
+        await _ask_section(message, state, pending)
+    return {"status": "ask", "pending": pending}
+
+
+async def _process_wardrobe_photo(
+    message: Message,
+    state: FSMContext,
+    file_id: str,
+    album: bool = False,
+) -> dict:
+    """Сохранить вещь сразу. album=True не шлёт отдельное сообщение на каждое фото."""
+    return await _autoplace_photo(message, state, file_id, silent=album)
+
+
+async def _place_album(message: Message, state: FSMContext, file_ids: list[str]) -> None:
+    placed: list[dict] = []
+    asks: list[dict] = []
+    for index, file_id in enumerate(file_ids):
+        outcome = await _autoplace_photo(message, state, file_id, silent=True)
+        status = outcome.get("status")
+        if status == "saved":
+            placed.append(outcome["placed"])
+        elif status == "ask":
+            asks.append(outcome["pending"])
+        elif status == "duplicate":
+            await state.update_data(
+                pending_album_rest=file_ids[index + 1:],
+                pending_album_placed=placed,
+                pending_place_queue=asks,
             )
-        await state.update_data(ai_saved_item_id=item_id)
-
-        cutout_status = await _persist_item_photo(message.from_user.id, item_id, image_bytes)
-
-        summary = build_russian_item_summary(category=category, analysis=analysis)
-        if category_notice:
-            summary = f"{category_notice}\n\n{summary}"
-
-        if analysis.photo_quality == "poor":
-            await message.answer(
-                "📸 Фото не очень чёткое — бот мог ошибиться с цветом или типом.\n\n"
-                "Совет: разложи вещь ровно на светлом фоне и сфоткай сверху. "
-                "Но если всё верно — просто подтверди 👇"
-            )
-
-        # Генерируем карточку вещи в Pinterest-стиле
-        try:
-            from services.item_card_service import ItemCardService
-            cat_label = CATEGORY_LABELS_RU.get(category, "")
-            parts = cat_label.split(" ", 1)
-            cat_emoji = parts[0] if len(parts) == 2 else ""
-            from bot.utils.translate import translate_item_type
-            translated_type = translate_item_type(analysis.type)
-            type_name = translated_type or (parts[1] if len(parts) == 2 else cat_label)
-            display_type = f"{cat_emoji} {type_name}".strip()
-
-            photo_img = Image.open(BytesIO(image_bytes))
-            if cutout_status == "ok":
-                from services.s3_storage_service import s3_service
-                png = s3_service.get_cutout(message.from_user.id, item_id)
-                if png:
-                    photo_img = Image.open(BytesIO(png))
-            card_bytes = ItemCardService().render_card(
-                photo=photo_img,
-                item_type=display_type,
-                color=analysis.primary_color or "",
-                style=analysis.formality or "",
-                season=analysis.season or "",
-            )
-            await safe_answer_photo(message,
-                photo=BufferedInputFile(card_bytes, filename="item_card.jpg"),
-                caption=summary,
-                reply_markup=confirm_ai_keyboard(),
-            )
-        except Exception:
-            logging.exception("Item card generation failed, sending text fallback")
-            await message.answer(summary, reply_markup=confirm_ai_keyboard())
-    else:
-        if album:
-            album_item_id = await add_item(
-                user_id=message.from_user.id,
-                category=category,
-                telegram_file_id=file_id,
-            )
-            await _save_photo_for_cutout(message.from_user.id, album_item_id, image_bytes)
-            await state.set_state(BotStates.upload_photos)
             return
-        # AI не распознал — сразу каскад ручной классификации
-        await message.answer(
-            "Не удалось распознать вещь автоматически.\n"
-            "Давайте укажем вручную. Выберите категорию:",
-            reply_markup=manual_category_keyboard(),
-        )
-        await state.set_state(BotStates.manual_select_category)
+    if asks:
+        await state.update_data(pending_place_queue=asks[1:], pending_album_placed=placed)
+        await _ask_section(message, state, asks[0], placed)
+        return
+    await state.update_data(pending_album_placed=None, pending_place_queue=None, pending_album_rest=None)
+    await _announce_saved(message, state, placed, message.from_user.id)
 
+
+async def _resume_album_queue(message: Message, state: FSMContext, user_id: int) -> None:
+    data = await state.get_data()
+    queue = list(data.get("pending_place_queue") or [])
+    placed = list(data.get("pending_album_placed") or [])
+    rest = list(data.get("pending_album_rest") or [])
+    if queue:
+        await state.update_data(pending_place_queue=queue[1:])
+        await _ask_section(message, state, queue[0], placed)
+        return
+    if rest:
+        await state.update_data(pending_album_rest=None)
+        extra_placed: list[dict] = []
+        extra_asks: list[dict] = []
+        for index, file_id in enumerate(rest):
+            outcome = await _autoplace_photo(message, state, file_id, silent=True)
+            if outcome.get("status") == "saved":
+                extra_placed.append(outcome["placed"])
+            elif outcome.get("status") == "ask":
+                extra_asks.append(outcome["pending"])
+            elif outcome.get("status") == "duplicate":
+                await state.update_data(
+                    pending_album_rest=rest[index + 1:],
+                    pending_album_placed=placed + extra_placed,
+                    pending_place_queue=extra_asks,
+                )
+                return
+        placed = placed + extra_placed
+        if extra_asks:
+            await state.update_data(pending_place_queue=extra_asks[1:], pending_album_placed=placed)
+            await _ask_section(message, state, extra_asks[0], placed)
+            return
+    await state.update_data(pending_album_placed=None, pending_place_queue=None, pending_album_rest=None)
+    if placed:
+        await _announce_saved(message, state, placed, user_id)
+        return
+    await _maybe_first_outfit_hint(message, state, user_id)
+    await state.set_state(BotStates.menu)
+
+
+@router.callback_query(F.data.startswith("wmove:"))
+async def misplace_item(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    item_id = callback.data.split(":", 1)[1]
+    await callback.message.answer("Куда положить?", reply_markup=_section_keyboard(f"wset:{item_id}"))
+
+
+@router.callback_query(F.data.startswith("wset:"))
+async def move_item_to_section(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        return
+    _prefix, item_id, category = parts
+    allowed = {code for code, _label in PLACE_SECTIONS}
+    if category not in allowed:
+        await callback.message.answer("Не понял раздел.")
+        return
+    updated = await update_item_category(callback.from_user.id, int(item_id), category)
+    if not updated:
+        await callback.message.answer("Не нашла эту вещь.")
+        return
+    await callback.message.answer(moved_message(category), reply_markup=menu_keyboard())
+
+
+@router.callback_query(F.data.startswith("wplace:"))
+async def place_into_section(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    category = callback.data.split(":", 1)[1]
+    allowed = {code for code, _label in PLACE_SECTIONS}
+    if category not in allowed:
+        await callback.message.answer("Не понял раздел.")
+        return
+    data = await state.get_data()
+    pending = dict(data.get("pending_place") or {})
+    analysis_payload = dict(pending.get("analysis") or {})
+    file_id = str(pending.get("file_id") or "")
+    if not file_id:
+        await callback.message.answer("Фото уже не жду. Пришли его ещё раз.", reply_markup=menu_keyboard())
+        await state.set_state(BotStates.menu)
+        return
+    analysis = _analysis_from_payload(analysis_payload)
+    image_bytes = await _download_photo_bytes(callback.message, file_id)
+    item_id, name = await _store_new_item(
+        callback.from_user.id, file_id, category, analysis, image_bytes,
+    )
+    placed = list(data.get("pending_album_placed") or [])
+    placed.append({"id": item_id, "category": category, "name": name})
+    await state.update_data(pending_place=None, pending_album_placed=placed)
+    await _resume_album_queue(callback.message, state, callback.from_user.id)
 
 @router.callback_query(F.data == "dup:skip")
 async def duplicate_skip(callback: CallbackQuery, state: FSMContext) -> None:
@@ -896,8 +1137,8 @@ async def duplicate_skip(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.message:
         return
     await state.update_data(pending_duplicate=None, duplicate_confirmed=False)
-    await callback.message.answer("Хорошо, вторую такую не добавляю.", reply_markup=after_upload_keyboard())
-    await state.set_state(BotStates.upload_photos)
+    await callback.message.answer("Хорошо, вторую такую не добавляю.", reply_markup=menu_keyboard())
+    await _resume_album_queue(callback.message, state, callback.from_user.id)
 
 
 @router.callback_query(F.data == "dup:add")
@@ -923,47 +1164,26 @@ async def duplicate_add_anyway(callback: CallbackQuery, state: FSMContext) -> No
         await manual_price_entered(_PriceReply(), state)
         return
     if pending.get("kind") != "ai":
-        await callback.message.answer("Не нашла, что добавлять.", reply_markup=after_upload_keyboard())
+        await callback.message.answer("Не нашла, что добавлять.", reply_markup=menu_keyboard())
         return
-    from services.ai_analyze_service import ItemAnalysis
-
-    analysis = ItemAnalysis()
-    for field in (
-        "type", "display_name", "primary_color", "secondary_color", "pattern",
-        "season", "formality", "gender_hint", "photo_quality",
-        "fit_volume", "length", "material", "lightness", "saturation",
-        "color_temperature", "pattern_scale", "formality_level", "shoe_style",
-    ):
-        setattr(analysis, field, pending.get(field))
+    analysis = _analysis_from_payload(pending)
     file_id = str(pending.get("file_id") or "")
-    category = str(pending.get("category") or "top")
-    item_id = await add_item(
-        user_id=callback.from_user.id,
-        category=category,
-        telegram_file_id=file_id,
+    category = str(pending.get("category") or "")
+    if not file_id or not category:
+        await callback.message.answer("Не нашла, что добавлять.", reply_markup=menu_keyboard())
+        return
+    image_bytes = await _download_photo_bytes(callback.message, file_id)
+    item_id, name = await _store_new_item(
+        callback.from_user.id, file_id, category, analysis, image_bytes,
     )
-    from services.ai_analyze_service import analysis_to_metadata
-
-    await update_item_metadata(
-        user_id=callback.from_user.id,
-        item_id=item_id,
-        metadata=analysis_to_metadata(analysis),
+    placed = list(data.get("pending_album_placed") or [])
+    placed.append({"id": item_id, "category": category, "name": name})
+    await state.update_data(
+        ai_saved_item_id=None,
+        duplicate_confirmed=False,
+        pending_album_placed=placed,
     )
-    if analysis.display_name:
-        await update_display_name(
-            user_id=callback.from_user.id,
-            item_id=item_id,
-            display_name=analysis.display_name,
-        )
-    await state.update_data(ai_saved_item_id=item_id, duplicate_confirmed=False)
-    await _save_photo_for_cutout(
-        callback.from_user.id, item_id, bot=callback.message.bot, file_id=file_id,
-    )
-    summary = build_russian_item_summary(category=category, analysis=analysis)
-    notice = pending.get("category_notice")
-    if notice:
-        summary = f"{notice}\n\n{summary}"
-    await callback.message.answer(summary, reply_markup=confirm_ai_keyboard())
+    await _resume_album_queue(callback.message, state, callback.from_user.id)
 
 
 @router.callback_query(F.data == "ai_confirm")
@@ -1240,12 +1460,6 @@ async def manual_back_to_season(callback: CallbackQuery, state: FSMContext) -> N
     await callback.message.answer("Выберите сезон:", reply_markup=season_inline_keyboard())
 
 
-@router.message(BotStates.upload_photos, F.text == "🏠 Меню")
-async def back_to_menu_from_upload(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.menu)
-    await message.answer("Главное меню:", reply_markup=menu_keyboard())
-
-
 @router.message(BotStates.upload_photos)
 async def upload_photo_prompt(message: Message, state: FSMContext) -> None:
     from bot.routers.menu import leave_navigation_text
@@ -1285,13 +1499,7 @@ async def delete_wardrobe_item(callback: CallbackQuery, state: FSMContext) -> No
         await callback.message.answer("Не нашла эту вещь. Обновите гардероб и попробуйте снова.")
         return
     await callback.message.answer("Удалила вещь из гардероба.")
-    try:
-        from services.s3_storage_service import s3_service
-        if s3_service.enabled:
-            s3_service.delete_photo(callback.from_user.id, item_id)
-            s3_service.delete_cutout(callback.from_user.id, item_id)
-    except Exception:
-        logging.exception("S3 delete failed")
+    _purge_stored_photos(callback.from_user.id, [item_id])
     items_left = await get_items(callback.from_user.id)
     if not items_left:
         await state.set_state(BotStates.menu)
@@ -1417,13 +1625,6 @@ async def handle_price_input(message: Message, state: FSMContext) -> None:
         await message.answer("Не удалось обновить цену. Попробуйте снова.")
 
 
-@router.message(BotStates.wardrobe_view, F.text == "🏠 Меню")
-async def wardrobe_back_to_menu(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.menu)
-    await state.update_data(rename_item_id=None)
-    await message.answer("Главное меню:", reply_markup=menu_keyboard())
-
-
 @router.message(BotStates.wardrobe_view, WardrobeRenamePending(), F.text)
 async def rename_wardrobe_item(message: Message, state: FSMContext) -> None:
     from bot.routers.menu import leave_navigation_text
@@ -1464,8 +1665,7 @@ async def action_upload(callback: CallbackQuery, state: FSMContext) -> None:
         pass
     if not callback.message:
         return
-    await state.set_state(BotStates.upload_category)
-    await callback.message.answer("Выберите категорию:", reply_markup=category_keyboard())
+    await upload_start(callback.message, state)
 
 
 @router.callback_query(F.data == "action:wardrobe")
@@ -1529,6 +1729,143 @@ async def continue_upload_handler(callback: CallbackQuery, state: FSMContext) ->
         "Хорошо! Добавь следующую вещь.",
         reply_markup=photo_upload_keyboard(),
     )
+
+
+# ── Гардероб: коллаж, листание, выбор, очистка ────────────────
+
+
+@router.callback_query(F.data.startswith("wboard:"))
+async def wardrobe_board_page(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    _prefix, code, page_text = callback.data.split(":", 2)
+    category = None if code == "all" else code
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, int(page_text), state,
+    )
+
+
+@router.callback_query(F.data.startswith("wsel:start:"))
+async def wardrobe_select_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    _name, _action, code, page_text = callback.data.split(":", 3)
+    await state.update_data(pending_selection=[])
+    category = None if code == "all" else code
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, int(page_text), state, selecting=True,
+    )
+
+
+@router.callback_query(F.data.startswith("wsel:toggle:"))
+async def wardrobe_select_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    item_id = int(callback.data.rsplit(":", 1)[-1])
+    selected = await _selected_ids(state)
+    if item_id in selected:
+        selected.remove(item_id)
+    else:
+        selected.add(item_id)
+    await state.update_data(pending_selection=sorted(selected))
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, page, state, selecting=True,
+    )
+
+
+@router.callback_query(F.data == "wsel:cancel")
+async def wardrobe_select_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    await state.update_data(pending_selection=None)
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
+
+
+@router.callback_query(F.data == "wsel:ask")
+async def wardrobe_select_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    selected = await _selected_ids(state)
+    if not selected:
+        await callback.message.answer("Сначала отметь номера.")
+        return
+    await callback.message.answer(
+        f"Удалить {len(selected)} вещей?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да", callback_data="wsel:yes"),
+            InlineKeyboardButton(text="Нет", callback_data="wsel:no"),
+        ]]),
+    )
+
+
+@router.callback_query(F.data == "wsel:no")
+async def wardrobe_select_keep(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, page, state, selecting=True,
+    )
+
+
+@router.callback_query(F.data == "wsel:yes")
+async def wardrobe_select_delete(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    selected = sorted(await _selected_ids(state))
+    removed: list[int] = []
+    for item_id in selected:
+        if await delete_item_by_id(user_id=callback.from_user.id, item_id=item_id):
+            removed.append(item_id)
+    _purge_stored_photos(callback.from_user.id, removed)
+    await state.update_data(pending_selection=None)
+    await callback.message.answer(f"Удалила {len(removed)}.")
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
+
+
+@router.callback_query(F.data == "wclear:ask")
+async def wardrobe_clear_ask(callback: CallbackQuery) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    total = len(await get_items(callback.from_user.id))
+    await callback.message.answer(
+        f"Удалить все {total} вещей?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да", callback_data="wclear:yes"),
+            InlineKeyboardButton(text="Нет", callback_data="wclear:no"),
+        ]]),
+    )
+
+
+@router.callback_query(F.data == "wclear:no")
+async def wardrobe_clear_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
+
+
+@router.callback_query(F.data == "wclear:yes")
+async def wardrobe_clear_yes(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    removed = await clear_user_items(callback.from_user.id)
+    _purge_stored_photos(callback.from_user.id, removed)
+    await state.update_data(pending_selection=None)
+    await _render_wardrobe_overview(callback.message, callback.from_user.id, state)
 
 
 # ── Гардероб: навигация по категориям и пагинация ────────────────
@@ -1613,89 +1950,6 @@ async def wardrobe_item_detail(callback: CallbackQuery) -> None:
             f"📸 Фото недоступно\n{caption}",
             reply_markup=_item_detail_keyboard(item_id),
         )
-
-
-# ── Task 13: фильтрация и сортировка гардероба ──────────────────
-
-
-async def _show_items_page(message: Message, items: list[dict], label: str, page: int = 0, user_id: int | None = None) -> None:
-    """Показать страницу из 5 вещей (текстовые карточки)."""
-    page_size = 5
-    start = page * page_size
-    page_items = items[start:start + page_size]
-    total = len(items)
-
-    header = f"{label}: {total} вещ{'ь' if total == 1 else 'и' if 2 <= total <= 4 else 'ей'}"
-    await message.answer(header)
-
-    owner_id = user_id if user_id is not None else message.from_user.id
-    for item in page_items:
-        caption = _build_item_caption(item)
-        price = item.get("price") or 0
-        if price:
-            caption += f"\n💰 {_format_price(price)}"
-        keyboard = _item_actions_keyboard(int(item["id"]), cutout_ok=item.get("cutout_status") == "ok")
-        sent = await _send_item_preview(message, user_id=owner_id, item=item, caption=caption, reply_markup=keyboard)
-        if sent is None:
-            await message.answer(caption, reply_markup=keyboard)
-
-    # Показать ещё
-    if start + page_size < total:
-        remaining = total - start - page_size
-        await message.answer(
-            f"Показано {min(page_size, total)} из {total}. Ещё {remaining} вещей.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"Показать ещё ({remaining})", callback_data=f"wpage:{page+1}:{label}")]
-            ]),
-        )
-
-
-@router.callback_query(F.data.startswith("wfilter:"))
-async def wardrobe_filter(callback: CallbackQuery) -> None:
-    await _safe_answer(callback)
-    if not callback.message:
-        return
-    user_id = callback.from_user.id
-    items = await get_items(user_id)
-
-    filter_key = callback.data.split(":", 1)[1]
-
-    if filter_key == "all":
-        filtered = items
-        label = "📋 Все вещи"
-    elif filter_key.startswith("s:"):
-        season = filter_key.split(":")[1]
-        filtered = [i for i in items if (i.get("season") or "").lower() == season]
-        label = {"winter": "❄️ Зимние", "demi": "🍂 Демисезон", "summer": "☀️ Летние"}.get(season, season)
-    else:
-        filtered = [i for i in items if i.get("category") == filter_key]
-        label = CATEGORY_LABELS_RU.get(filter_key, filter_key)
-
-    if not filtered:
-        await callback.message.answer(f"{label}: пусто")
-        return
-
-    await _show_items_page(callback.message, filtered, label, page=0, user_id=callback.from_user.id)
-
-
-@router.callback_query(F.data.startswith("wsort:"))
-async def wardrobe_sort(callback: CallbackQuery) -> None:
-    await _safe_answer(callback)
-    if not callback.message:
-        return
-    items = await get_items(callback.from_user.id)
-
-    sort_key = callback.data.split(":")[1]
-    if sort_key == "price_desc":
-        items = sorted(items, key=lambda x: x.get("price") or 0, reverse=True)
-        label = "💰 По цене (дорогие → дешёвые)"
-    elif sort_key == "date_desc":
-        items = sorted(items, key=lambda x: x.get("created_at") or "", reverse=True)
-        label = "🕐 Новые первые"
-    else:
-        label = "📋 Все вещи"
-
-    await _show_items_page(callback.message, items, label, page=0, user_id=callback.from_user.id)
 
 
 # ── /check — проверка совместимости двух вещей ──────────────────

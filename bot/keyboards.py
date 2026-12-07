@@ -2,7 +2,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardBu
 
 from config.categories import (
     CATEGORY_LABELS_RU, SUBCATEGORIES,
-    COLORS_RU, SEASONS_RU, FORMALITY_RU, normalize_category,
+    COLORS_RU, SEASONS_RU, FORMALITY_RU,
 )
 
 
@@ -16,11 +16,6 @@ def menu_keyboard() -> ReplyKeyboardMarkup:
         resize_keyboard=True,
         is_persistent=True,
     )
-
-
-def more_menu_keyboard() -> ReplyKeyboardMarkup:
-    """Подменю «Ещё» больше нет: старый вызов оставляет главное меню."""
-    return menu_keyboard()
 
 
 def occasion_keyboard() -> InlineKeyboardMarkup:
@@ -39,14 +34,6 @@ def occasion_keyboard() -> InlineKeyboardMarkup:
             for label, code in pairs[index:index + 2]
         ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def season_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❄️ Зима", callback_data="season:winter")],
-        [InlineKeyboardButton(text="🍂 Весна/осень", callback_data="season:demi")],
-        [InlineKeyboardButton(text="☀️ Лето", callback_data="season:summer")],
-    ])
 
 
 def category_keyboard() -> ReplyKeyboardMarkup:
@@ -152,33 +139,6 @@ def confirm_ai_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="✅ Всё верно", callback_data="ai_confirm"),
             InlineKeyboardButton(text="✏️ Указать вручную", callback_data="ai_manual"),
         ]
-    ])
-
-
-def wardrobe_filter_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="👕 Верх", callback_data="wfilter:top"),
-            InlineKeyboardButton(text="👖 Низ", callback_data="wfilter:bottom"),
-            InlineKeyboardButton(text="👟 Обувь", callback_data="wfilter:shoes"),
-        ],
-        [
-            InlineKeyboardButton(text="🧥 Верхняя", callback_data="wfilter:outerwear"),
-            InlineKeyboardButton(text="👗 Платья", callback_data="wfilter:onepiece"),
-            InlineKeyboardButton(text="🎩 Аксессуары", callback_data="wfilter:accessory"),
-        ],
-        [
-            InlineKeyboardButton(text="❄️ Зима", callback_data="wfilter:s:winter"),
-            InlineKeyboardButton(text="🍂 Демисезон", callback_data="wfilter:s:demi"),
-            InlineKeyboardButton(text="☀️ Лето", callback_data="wfilter:s:summer"),
-        ],
-        [
-            InlineKeyboardButton(text="💰 По цене ↓", callback_data="wsort:price_desc"),
-            InlineKeyboardButton(text="🕐 Новые", callback_data="wsort:date_desc"),
-        ],
-        [
-            InlineKeyboardButton(text="📋 Все вещи", callback_data="wfilter:all"),
-        ],
     ])
 
 
@@ -332,35 +292,6 @@ def after_upload_capsule_keyboard(capsule_names: list[str], item_id: int) -> Inl
     rows.append([
         InlineKeyboardButton(text="⏩ Пропустить", callback_data="capsule:suggest:skip"),
     ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-# ── Base item selection keyboards ──────────────────────────────
-
-
-_BASE_CAT_EMOJI = {
-    "top": "👕", "bottom": "👖", "outerwear": "🧥",
-    "shoes": "👟", "accessory": "🧢", "onepiece": "👔",
-}
-
-
-def base_item_select_keyboard(items: list[dict], occasion: str) -> InlineKeyboardMarkup:
-    """Select base item for multi-outfit generation."""
-    from bot.utils.translate import item_label
-
-    rows: list[list[InlineKeyboardButton]] = []
-    for item in items[:8]:
-        cat = normalize_category(str(item.get("category") or "")) or ""
-        emoji = _BASE_CAT_EMOJI.get(cat, "📦")
-        label = f"{emoji} {item_label(item) or 'Вещь'}"[:40]
-        rows.append([InlineKeyboardButton(
-            text=label,
-            callback_data=f"base:item:{item['id']}:{occasion}",
-        )])
-    rows.append([InlineKeyboardButton(
-        text="🎲 Бот выберет сам",
-        callback_data=f"base:auto:{occasion}",
-    )])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

@@ -988,6 +988,23 @@ async def get_wardrobe_stats(user_id: int) -> dict:
     }
 
 
+async def update_item_category(user_id: int, item_id: int, category: str) -> bool:
+    """Меняет только раздел вещи. Цвет, сезон и остальные поля не трогает."""
+    async with _connect() as db:
+        if _USE_PG:
+            result = await db._conn.execute(
+                "UPDATE wardrobe_items SET category = $1 WHERE id = $2 AND user_id = $3",
+                category, item_id, user_id,
+            )
+            return result.split()[-1] != "0"
+        await db.execute(
+            "UPDATE wardrobe_items SET category = ? WHERE id = ? AND user_id = ?",
+            (category, item_id, user_id),
+        )
+        await db.commit()
+        return db.rowcount > 0
+
+
 async def update_item_price(user_id: int, item_id: int, price: int) -> bool:
     async with _connect() as db:
         if _USE_PG:
@@ -1005,12 +1022,19 @@ async def update_item_price(user_id: int, item_id: int, price: int) -> bool:
             return db.rowcount > 0
 
 
-async def clear_user_items(user_id: int) -> None:
+async def clear_user_items(user_id: int) -> list[int]:
+    """Удаляет строки гардероба и возвращает id, чтобы вызывающий стёр файлы."""
     async with _connect() as db:
+        rows = await db.fetch(
+            f"SELECT id FROM wardrobe_items WHERE user_id = {_ph(1)}",
+            (user_id,),
+        )
+        ids = [int(row["id"]) for row in rows]
         await db.execute(
             f"DELETE FROM wardrobe_items WHERE user_id = {_ph(1)}", (user_id,),
         )
         await db.commit()
+    return ids
 
 
 # ─── User Profiles / Location ───────────────────────────────────
@@ -1038,6 +1062,9 @@ async def get_user_location(user_id: int) -> tuple[str, float | None, float | No
 
 
 async def set_user_location(user_id: int, city: str, lat: float | None = None, lon: float | None = None) -> None:
+    from services.subscription_service import get_or_create_user
+
+    await get_or_create_user(user_id)
     async with _connect() as db:
         await db.execute(
             f"UPDATE user_profiles SET city = {_ph(1)}, lat = {_ph(2)}, lon = {_ph(3)}, "

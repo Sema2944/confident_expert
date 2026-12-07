@@ -8,7 +8,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.keyboards import (
-    after_like_keyboard, after_why_keyboard, base_item_select_keyboard,
+    after_like_keyboard, after_why_keyboard,
     capsule_optional_keyboard, capsule_select_keyboard,
     mannequin_review_keyboard, menu_keyboard, occasion_keyboard, outfit_choice_keyboard,
     outfit_reaction_keyboard,
@@ -39,8 +39,6 @@ from services.outfit_generation_service import (
     OutfitResult,
     OutfitService,
     effective_category,
-    is_office_forbidden_bottom,
-    is_shoe_item,
     outfit_requirement_messages,
     winter_office,
 )
@@ -142,7 +140,7 @@ async def _log_outfit_event(event_name: str, message: Message, *, user_id: int |
 
 
 def _collect_outfit_file_ids(items_payload: dict[str, list[str]]) -> list[str]:
-    category_order = ["top", "bottom", "dress", "outerwear", "shoes", "accessories"]
+    category_order = ["top", "bottom", "dress", "outerwear", "shoes", "accessories", "headwear"]
     file_ids: list[str] = []
     for category in category_order:
         file_ids.extend(items_payload.get(category, []))
@@ -432,10 +430,10 @@ def _items_from_payload(all_items: list[dict], items_payload: dict) -> list[dict
 
 
 def _payload_from_items(items: list[dict]) -> dict[str, list[str]]:
-    payload = {slot: [] for slot in ("top", "bottom", "dress", "outerwear", "shoes", "accessories")}
+    payload = {slot: [] for slot in ("top", "bottom", "dress", "outerwear", "shoes", "accessories", "headwear")}
     for item in items:
         category = effective_category(item)
-        slot = {"onepiece": "dress", "accessory": "accessories"}.get(category or "", category or "")
+        slot = {"onepiece": "dress", "accessory": "accessories", "headwear": "headwear"}.get(category or "", category or "")
         file_id = item.get("processed_file_id") or item.get("telegram_file_id")
         if slot in payload and isinstance(file_id, str) and file_id:
             payload[slot].append(file_id)
@@ -956,16 +954,9 @@ async def request_outfit(message: Message, state: FSMContext) -> None:
     await message.answer("Выбери повод:", reply_markup=occasion_keyboard())
 
 
-SEASONS = {
-    "❄️ Зима": "winter",
-    "🍂 Весна/осень": "demi",
-    "☀️ Лето": "summer",
-}
-_SEASON_CODES = set(SEASONS.values())
-
-
 async def pause_for_city(message: Message, state: FSMContext, user_id: int, pending: dict) -> bool:
     """True — вопрос о городе уже на экране, подбор ещё не начат."""
+    await get_or_create_user(user_id)
     if await is_location_confirmed(user_id):
         return False
     await state.set_state(BotStates.setting_city)
@@ -1131,23 +1122,6 @@ async def occasion_picked(callback: CallbackQuery, state: FSMContext) -> None:
     await start_occasion(callback.message, state, code, user_id=callback.from_user.id, locked=True)
 
 
-@router.callback_query(F.data.startswith("season:"))
-async def season_picked(callback: CallbackQuery, state: FSMContext) -> None:
-    try:
-        await callback.answer()
-    except Exception:
-        pass
-    if not callback.message or not callback.data:
-        return
-    code = callback.data.split(":", 1)[1]
-    if code not in _SEASON_CODES:
-        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
-        return
-    data = await state.get_data()
-    occasion = data.get("occasion") or data.get("pending_occasion") or data.get("last_occasion_code") or "casual"
-    await start_occasion(callback.message, state, occasion, user_id=callback.from_user.id)
-
-
 @router.message(BotStates.request_occasion, F.text)
 async def set_occasion(message: Message, state: FSMContext) -> None:
     from bot.routers.menu import leave_menu_button
@@ -1184,47 +1158,6 @@ async def handle_idle_text(message: Message, state: FSMContext) -> None:
     await message.answer(
         "Я рядом. Нажми «✨ Собрать образ» или напиши, куда идёшь: работа, свидание, прогулка.",
         reply_markup=menu_keyboard(),
-    )
-
-
-async def _show_base_selection(message: Message, state: FSMContext, occasion: str, *, user_id: int = 0) -> None:
-    """Show base item picker for multi-outfit generation."""
-    if not user_id:
-        user_id = message.from_user.id if message.from_user else 0
-    items = await get_items(user_id)
-    if not items:
-        await message.answer("Гардероб пуст.", reply_markup=menu_keyboard())
-        await state.set_state(BotStates.menu)
-        return
-
-    # Filter to key base categories: onepiece, bottom, top, outerwear
-    base_candidates = []
-    for it in items:
-        if is_shoe_item(it):
-            continue
-        if normalize_category(it.get("category")) not in ("onepiece", "bottom", "top", "outerwear"):
-            continue
-        if occasion in ("work_office", "interview") and is_office_forbidden_bottom(it):
-            continue
-        base_candidates.append(it)
-    if not base_candidates:
-        # Fallback: generate single outfit without base selection
-        from datetime import date
-        from services.weather_service import detect_season_for_user
-        season, weather_msg = await detect_season_for_user(user_id)
-        data = await state.get_data()
-        today = date.today().isoformat()
-        if weather_msg and data.get("last_weather_date") != today:
-            await message.answer(weather_msg)
-            await state.update_data(last_weather_date=today)
-        await _generate_and_show_outfit(message=message, state=state, occasion_code=occasion, season=season, count=1)
-        return
-
-    await state.update_data(pending_occasion=occasion)
-    await state.set_state(BotStates.menu)
-    await message.answer(
-        "Выбери базовую вещь для образов:",
-        reply_markup=base_item_select_keyboard(base_candidates, occasion),
     )
 
 
@@ -1635,29 +1568,6 @@ async def change_base(callback: CallbackQuery, state: FSMContext) -> None:
         occasion,
         user_id=callback.from_user.id,
         locked=True,
-    )
-
-
-@router.message(BotStates.request_season, F.text)
-async def set_season(message: Message, state: FSMContext) -> None:
-    from bot.routers.menu import leave_menu_button
-    if await leave_menu_button(message, state):
-        return
-
-    season = SEASONS.get(message.text)
-    if not season:
-        await message.answer("Выбери сезон кнопкой.")
-        return
-
-    data = await state.get_data()
-    occasion = data.get("occasion", "casual")
-
-    await _generate_and_show_outfit(
-        message=message,
-        state=state,
-        occasion_code=occasion,
-        season=season,
-        count=1,
     )
 
 

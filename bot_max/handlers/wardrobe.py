@@ -8,11 +8,27 @@ from maxapi.context import MemoryContext
 from maxapi.types import MessageCreated, MessageCallback
 from maxapi.types.attachments.image import Image as MaxImage
 
-from bot.storage import add_item, get_items, get_wardrobe_stats
-from bot_max.keyboards import menu_keyboard, back_to_menu_keyboard
+from bot.routers.wardrobe import _item_title, _purge_stored_photos
+from bot.storage import (
+    add_item,
+    clear_user_items,
+    get_items,
+    update_display_name,
+    update_item_category,
+    update_item_metadata,
+)
+from bot_max.keyboards import menu_keyboard, back_to_menu_keyboard, misplace_keyboard, place_section_keyboard
 from bot_max.states import MaxStates
-from config.categories import CATEGORY_LABELS_RU
-from config.settings import settings
+from services.ai_analyze_service import AIAnalyzeService, ItemAnalysis, analysis_to_metadata
+from services.wardrobe_sections import (
+    PLACE_SECTIONS,
+    WARDROBE_FILTERS,
+    item_display_name,
+    placed_message,
+    moved_message,
+    recognized_category,
+    section_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,136 +90,383 @@ async def on_photo(event: MessageCreated, context: MemoryContext):
         await event.message.answer("Не удалось скачать фото. Попробуй ещё раз.")
         return
 
-    # AI-анализ (если есть ключ)
-    analysis = {}
-    if settings.ai_api_key:
-        try:
-            from services.ai_analyze_service import AIAnalyzeService
-            svc = AIAnalyzeService()
-            analysis = await svc.analyze_item(photo_bytes) or {}
-        except Exception:
-            logger.exception("AI analysis failed")
-
-    category = analysis.get("category", "top")
-    item_type = analysis.get("item_name_ru") or analysis.get("type", "unknown")
-    primary_color = analysis.get("primary_color", "unknown")
-
-    # Загрузить фото в S3 (если настроено)
-    s3_url = None
+    analysis = ItemAnalysis()
     try:
-        from services.s3_storage_service import s3_service
-        item_id_temp = 0  # placeholder, обновим после insert
-        s3_url = s3_service.upload_photo(user_id, item_id_temp, photo_bytes)
+        analysis = await AIAnalyzeService().analyze(image_bytes=photo_bytes)
     except Exception:
-        pass
+        logger.exception("AI analysis failed")
 
+    category = None if analysis.photo_quality == "unclear" else recognized_category(analysis.type)
+    if not category:
+        await context.update_data(pending_place={
+            "photo_url": photo_url,
+            "file_token": f"max:{user_id}:{photo_url[:60]}",
+            "type": analysis.type,
+            "display_name": analysis.display_name,
+            "primary_color": analysis.primary_color,
+            "secondary_color": analysis.secondary_color,
+            "pattern": analysis.pattern,
+            "season": analysis.season,
+            "formality": analysis.formality,
+            "gender_hint": analysis.gender_hint,
+        })
+        await context.set_state(MaxStates.upload_photo)
+        await event.message.answer("Куда положить?", attachments=[place_section_keyboard("wplace")])
+        return
+
+    text, keyboard = await _save_max_item(
+        user_id=user_id,
+        category=category,
+        analysis=analysis,
+        file_token=f"max:{user_id}:{photo_url[:60]}",
+        photo_bytes=photo_bytes,
+        photo_url=photo_url,
+    )
+    await event.message.answer(text, attachments=[keyboard])
+
+
+async def _save_max_item(
+    *,
+    user_id: int,
+    category: str,
+    analysis: ItemAnalysis,
+    file_token: str,
+    photo_bytes: bytes,
+    photo_url: str,
+) -> tuple[str, object]:
+    name = item_display_name(analysis.display_name)
     item_id = await add_item(
         user_id=user_id,
         category=category,
-        telegram_file_id=f"max:{user_id}:{photo_url[:60]}",  # MAX не имеет file_id как Telegram
-        item_type=item_type,
-        primary_color=primary_color,
-        secondary_color=analysis.get("secondary_color"),
-        pattern=analysis.get("pattern"),
-        season=analysis.get("season"),
-        formality=analysis.get("formality"),
-        display_name=item_type if item_type != "unknown" else None,
-        photo_url=s3_url or photo_url,
+        telegram_file_id=file_token,
+        item_type=analysis.type,
+        primary_color=analysis.primary_color,
+        secondary_color=analysis.secondary_color,
+        pattern=analysis.pattern,
+        season=analysis.season,
+        formality=analysis.formality,
+        gender_hint=analysis.gender_hint,
+        display_name=name,
+        photo_url=photo_url,
+    )
+    await update_item_metadata(user_id=user_id, item_id=item_id, metadata=analysis_to_metadata(analysis))
+    await update_display_name(user_id=user_id, item_id=item_id, display_name=name)
+    try:
+        from services.s3_storage_service import s3_service
+        from bot.storage import update_photo_url
+        if photo_bytes and s3_service.enabled:
+            real_url = s3_service.upload_photo(user_id, item_id, photo_bytes)
+            if real_url:
+                await update_photo_url(user_id, item_id, real_url)
+    except Exception:
+        logger.exception("MAX photo upload failed")
+    return placed_message(category, name), misplace_keyboard(item_id)
+
+
+def _analysis_from_pending(pending: dict) -> ItemAnalysis:
+    return ItemAnalysis(
+        type=pending.get("type"),
+        display_name=pending.get("display_name"),
+        primary_color=pending.get("primary_color"),
+        secondary_color=pending.get("secondary_color"),
+        pattern=pending.get("pattern"),
+        season=pending.get("season"),
+        formality=pending.get("formality"),
+        gender_hint=pending.get("gender_hint"),
     )
 
-    # Обновить S3 с правильным item_id
-    if s3_url and item_id:
-        try:
-            from services.s3_storage_service import s3_service
-            from bot.storage import update_photo_url
-            real_url = s3_service.upload_photo(user_id, item_id, photo_bytes)
-            await update_photo_url(user_id, item_id, real_url)
-            from services.cutout_service import ensure_cutout
-            compressed = photo_bytes
-            try:
-                compressed = s3_service._compress_photo(photo_bytes)
-            except Exception:
-                compressed = photo_bytes
-            await ensure_cutout(user_id, item_id, compressed)
-        except Exception:
-            pass
 
-    cat_label = CATEGORY_LABELS_RU.get(category, category)
-    color_text = f" • {primary_color}" if primary_color and primary_color != "unknown" else ""
-    name_text = f" • {item_type}" if item_type and item_type != "unknown" else ""
+def max_wardrobe_text(items: list[dict]) -> str:
+    """Нумерованный список. Картинку коллажа MAX этим клиентом не прикладывает."""
+    lines = [f"{index}. {_item_title(item)}" for index, item in enumerate(items, start=1)]
+    return "\n".join(lines)
 
-    text = f"✅ Добавлено: {cat_label}{name_text}{color_text}"
 
-    # Подсказка
-    items = await get_items(user_id)
-    categories_present = {item.get("category") for item in items}
-    can_build = (
-        ("top" in categories_present and "bottom" in categories_present)
-        or "onepiece" in categories_present
-    ) and "shoes" in categories_present
+def max_wardrobe_keyboard(items: list[dict]) -> object:
+    from bot_max.keyboards import _inline_kb
+    from maxapi.types import CallbackButton
 
-    if can_build and len(items) <= 6:
-        text += "\n\n🎉 Уже можно собрать образ! Нажми «✨ Собрать образ»"
-    elif not can_build:
-        missing = []
-        if "shoes" not in categories_present:
-            missing.append("обувь")
-        if "onepiece" not in categories_present:
-            if "top" not in categories_present:
-                missing.append("верх")
-            if "bottom" not in categories_present:
-                missing.append("низ")
-        if missing:
-            text += f"\n\nДля первого образа осталось добавить: {', '.join(missing)}"
-
-    await event.message.answer(text, attachments=[menu_keyboard()])
+    rows = []
+    filters = [
+        CallbackButton(text=label, payload=f"wboard:{code}")
+        for code, label in WARDROBE_FILTERS
+    ]
+    rows.append(filters[:4])
+    rows.append(filters[4:])
+    number_row = []
+    for index, item in enumerate(items[:12], start=1):
+        number_row.append(CallbackButton(text=str(index), payload=f"witem:{item['id']}"))
+        if len(number_row) == 4:
+            rows.append(number_row)
+            number_row = []
+    if number_row:
+        rows.append(number_row)
+    rows.append([CallbackButton(text="Выбрать несколько", payload="wsel:start")])
+    rows.append([CallbackButton(text="Очистить весь гардероб", payload="wclear:ask")])
+    return _inline_kb(rows)
 
 
 # ─── Кнопка «Мой гардероб» ─────────────────────────────────
+
+async def _send_max_wardrobe(bot, chat_id, items: list[dict]) -> None:
+    """Список с номерами. Коллаж собирается общим сервисом; вложение в MAX нет чем отправить."""
+    if not items:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Гардероб пуст.",
+            attachments=[menu_keyboard()],
+        )
+        return
+    page = items[:12]
+    try:
+        from services.wardrobe_board import render_numbered_collage
+        render_numbered_collage([(index, None) for index in range(1, len(page) + 1)])
+    except Exception:
+        logger.exception("MAX collage build failed, list is the fallback")
+    await bot.send_message(
+        chat_id=chat_id,
+        text=max_wardrobe_text(page),
+        attachments=[max_wardrobe_keyboard(page)],
+    )
+
 
 @router.message_callback(F.callback.payload == "action:wardrobe")
 async def cb_wardrobe(event: MessageCallback, context: MemoryContext):
     await event.answer()
     user_id = event.callback.user.user_id
     chat_id = event.message.recipient.chat_id if event.message else None
-
-    items = await get_items(user_id)
-    if not items:
-        if chat_id:
-            await event.bot.send_message(
-                chat_id=chat_id,
-                text="Гардероб пуст. Отправь фото первой вещи!",
-                attachments=[menu_keyboard()],
-            )
+    if not chat_id:
         return
+    await _send_max_wardrobe(event.bot, chat_id, await get_items(user_id))
 
-    stats = await get_wardrobe_stats(user_id)
-    total = stats["total_items"]
-    value = stats["total_value"]
 
-    def _w(n):
-        if 11 <= n % 100 <= 19:
-            return "вещей"
-        last = n % 10
-        if last == 1:
-            return "вещь"
-        if 2 <= last <= 4:
-            return "вещи"
-        return "вещей"
+@router.message_callback(F.callback.payload.startswith("wboard:"))
+async def cb_wardrobe_filter(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    code = event.callback.payload.split(":", 1)[1]
+    user_id = event.callback.user.user_id
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    items = await get_items(user_id)
+    if code != "all":
+        items = [item for item in items if item.get("category") == code]
+    if not items:
+        await event.bot.send_message(chat_id=chat_id, text=f"{section_name(code)}: пусто", attachments=[menu_keyboard()])
+        return
+    await _send_max_wardrobe(event.bot, chat_id, items)
 
-    text = f"👗 Твой гардероб\n\n📦 {total} {_w(total)}"
-    if value:
-        text += f" на сумму {value:,} ₽".replace(",", " ")
 
-    text += "\n\n📊 По категориям:\n"
-    for cat_key, data in stats["categories"].items():
-        label = CATEGORY_LABELS_RU.get(cat_key, cat_key)
-        cnt = data["count"]
-        text += f"  {label}: {cnt}\n"
-
+@router.message_callback(F.callback.payload.startswith("wmove:"))
+async def cb_misplace(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    item_id = event.callback.payload.split(":", 1)[1]
+    chat_id = event.message.recipient.chat_id if event.message else None
     if chat_id:
         await event.bot.send_message(
             chat_id=chat_id,
-            text=text,
-            attachments=[menu_keyboard()],
+            text="Куда положить?",
+            attachments=[place_section_keyboard(f"wset:{item_id}")],
         )
+
+
+@router.message_callback(F.callback.payload.startswith("wset:"))
+async def cb_move_section(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    _prefix, item_id, category = event.callback.payload.split(":", 2)
+    chat_id = event.message.recipient.chat_id if event.message else None
+    allowed = {code for code, _label in PLACE_SECTIONS}
+    if category not in allowed or not chat_id:
+        return
+    updated = await update_item_category(event.callback.user.user_id, int(item_id), category)
+    text = moved_message(category) if updated else "Не нашла эту вещь."
+    await event.bot.send_message(chat_id=chat_id, text=text, attachments=[menu_keyboard()])
+
+
+@router.message_callback(F.callback.payload.startswith("wplace:"))
+async def cb_place_section(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    category = event.callback.payload.split(":", 1)[1]
+    data = await context.get_data()
+    pending = dict(data.get("pending_place") or {})
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    if not pending.get("file_token"):
+        await event.bot.send_message(chat_id=chat_id, text="Фото уже не жду. Пришли его ещё раз.", attachments=[menu_keyboard()])
+        return
+    analysis = _analysis_from_pending(pending)
+    text, keyboard = await _save_max_item(
+        user_id=event.callback.user.user_id,
+        category=category,
+        analysis=analysis,
+        file_token=str(pending["file_token"]),
+        photo_bytes=b"",
+        photo_url=str(pending.get("photo_url") or ""),
+    )
+    await context.update_data(pending_place=None)
+    await event.bot.send_message(chat_id=chat_id, text=text, attachments=[keyboard])
+
+
+@router.message_callback(F.callback.payload == "wclear:ask")
+async def cb_clear_ask(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    from bot_max.keyboards import _inline_kb
+    from maxapi.types import CallbackButton
+
+    total = len(await get_items(event.callback.user.user_id))
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    await event.bot.send_message(
+        chat_id=chat_id,
+        text=f"Удалить все {total} вещей?",
+        attachments=[_inline_kb([[
+            CallbackButton(text="Да", payload="wclear:yes"),
+            CallbackButton(text="Нет", payload="wclear:no"),
+        ]])],
+    )
+
+
+@router.message_callback(F.callback.payload == "wclear:no")
+async def cb_clear_no(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if chat_id:
+        await _send_max_wardrobe(event.bot, chat_id, await get_items(event.callback.user.user_id))
+
+
+@router.message_callback(F.callback.payload == "wclear:yes")
+async def cb_clear_yes(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    user_id = event.callback.user.user_id
+    removed = await clear_user_items(user_id)
+    _purge_stored_photos(user_id, removed)
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if chat_id:
+        await _send_max_wardrobe(event.bot, chat_id, [])
+
+
+def _select_keyboard(items: list[dict], selected: set[int]):
+    from bot_max.keyboards import _inline_kb
+    from maxapi.types import CallbackButton
+
+    rows = []
+    row = []
+    for index, item in enumerate(items[:12], start=1):
+        item_id = int(item["id"])
+        mark = "✅ " if item_id in selected else ""
+        row.append(CallbackButton(text=f"{mark}{index}", payload=f"wsel:toggle:{item_id}"))
+        if len(row) == 4:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([CallbackButton(text=f"Удалить выбранные ({len(selected)})", payload="wsel:ask")])
+    rows.append([CallbackButton(text="Отмена", payload="wsel:cancel")])
+    return _inline_kb(rows)
+
+
+@router.message_callback(F.callback.payload == "wsel:start")
+async def cb_select_start(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    await context.update_data(pending_selection=[])
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    items = await get_items(event.callback.user.user_id)
+    await event.bot.send_message(
+        chat_id=chat_id,
+        text=max_wardrobe_text(items[:12]) or "Гардероб пуст.",
+        attachments=[_select_keyboard(items, set())],
+    )
+
+
+@router.message_callback(F.callback.payload.startswith("wsel:toggle:"))
+async def cb_select_toggle(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    item_id = int(event.callback.payload.rsplit(":", 1)[-1])
+    data = await context.get_data()
+    selected = {int(value) for value in (data.get("pending_selection") or [])}
+    if item_id in selected:
+        selected.remove(item_id)
+    else:
+        selected.add(item_id)
+    await context.update_data(pending_selection=sorted(selected))
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    items = await get_items(event.callback.user.user_id)
+    await event.bot.send_message(
+        chat_id=chat_id,
+        text=max_wardrobe_text(items[:12]),
+        attachments=[_select_keyboard(items, selected)],
+    )
+
+
+@router.message_callback(F.callback.payload == "wsel:cancel")
+async def cb_select_cancel(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    await context.update_data(pending_selection=None)
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if chat_id:
+        await _send_max_wardrobe(event.bot, chat_id, await get_items(event.callback.user.user_id))
+
+
+@router.message_callback(F.callback.payload == "wsel:ask")
+async def cb_select_ask(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    from bot_max.keyboards import _inline_kb
+    from maxapi.types import CallbackButton
+
+    data = await context.get_data()
+    selected = list(data.get("pending_selection") or [])
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    if not selected:
+        await event.bot.send_message(chat_id=chat_id, text="Сначала отметь номера.")
+        return
+    await event.bot.send_message(
+        chat_id=chat_id,
+        text=f"Удалить {len(selected)} вещей?",
+        attachments=[_inline_kb([[
+            CallbackButton(text="Да", payload="wsel:yes"),
+            CallbackButton(text="Нет", payload="wsel:no"),
+        ]])],
+    )
+
+
+@router.message_callback(F.callback.payload == "wsel:no")
+async def cb_select_no(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    data = await context.get_data()
+    selected = {int(value) for value in (data.get("pending_selection") or [])}
+    items = await get_items(event.callback.user.user_id)
+    await event.bot.send_message(
+        chat_id=chat_id,
+        text=max_wardrobe_text(items[:12]),
+        attachments=[_select_keyboard(items, selected)],
+    )
+
+
+@router.message_callback(F.callback.payload == "wsel:yes")
+async def cb_select_yes(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    from bot.storage import delete_item_by_id
+
+    user_id = event.callback.user.user_id
+    data = await context.get_data()
+    selected = [int(value) for value in (data.get("pending_selection") or [])]
+    removed = []
+    for item_id in selected:
+        if await delete_item_by_id(user_id=user_id, item_id=item_id):
+            removed.append(item_id)
+    _purge_stored_photos(user_id, removed)
+    await context.update_data(pending_selection=None)
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if chat_id:
+        await _send_max_wardrobe(event.bot, chat_id, await get_items(user_id))

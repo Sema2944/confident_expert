@@ -178,6 +178,9 @@ class StartAndCityTests(unittest.IsolatedAsyncioTestCase):
         state = _State(pending_base_item_id=None)
         detect = AsyncMock(return_value=("summer", "жарко"))
         with patch("bot.routers.outfits.is_location_confirmed", new=AsyncMock(return_value=False)), patch(
+            "bot.routers.outfits.get_or_create_user",
+            new=AsyncMock(return_value={"user_id": 5}),
+        ), patch(
             "services.weather_service.detect_season_for_user",
             new=detect,
         ):
@@ -208,7 +211,6 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_occasion_skips_base_picker_and_capsule_question(self) -> None:
         message = AsyncMock()
         state = _State()
-        show_base = AsyncMock()
         with patch("bot.routers.outfits.is_location_confirmed", new=AsyncMock(return_value=True)), patch(
             "bot.routers.outfits.get_items",
             new=AsyncMock(return_value=[{"id": 2, "category": "top"}]),
@@ -222,14 +224,10 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
             "bot.routers.outfits._generate_and_show_multi_outfits",
             new=AsyncMock(),
         ) as shown, patch(
-            "bot.routers.outfits._show_base_selection",
-            new=show_base,
-        ), patch(
             "bot.routers.outfits.get_user_capsules",
             new=AsyncMock(return_value=[{"id": 1, "name": "Офис"}]),
         ):
             await _generate_from_occasion(message, state, "date", 5)
-        show_base.assert_not_awaited()
         shown.assert_awaited()
         self.assertTrue(shown.await_args.kwargs["base_is_auto"])
         joined = "\n".join(_texts(message))
@@ -243,13 +241,8 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
         callback.from_user.id = 9
         state = _State(last_occasion_code="party", last_base_item_id=3)
         started = AsyncMock()
-        show_base = AsyncMock()
-        with patch("bot.routers.outfits.start_occasion", new=started), patch(
-            "bot.routers.outfits._show_base_selection",
-            new=show_base,
-        ):
+        with patch("bot.routers.outfits.start_occasion", new=started):
             await change_base(callback, state)
-        show_base.assert_not_awaited()
         started.assert_awaited()
         self.assertEqual(started.await_args.args[2], "party")
 

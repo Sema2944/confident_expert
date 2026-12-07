@@ -75,7 +75,7 @@ def _retry_due(retry_at: str) -> bool:
 
 
 class OutfitImageService:
-    _CATEGORY_ORDER = ["top", "bottom", "dress", "outerwear", "shoes", "accessories"]
+    _CATEGORY_ORDER = ["top", "bottom", "dress", "outerwear", "shoes", "accessories", "headwear"]
 
     async def render_outfit_image(
         self,
@@ -240,5 +240,7 @@ class OutfitImageService:
 
         if category_images.get("accessories") is not None:
             template_images["accessories"] = category_images["accessories"]
+        elif category_images.get("headwear") is not None:
+            template_images["accessories"] = category_images["headwear"]
 
         return PhotoTemplateService.compose(template_images, template_name=template_name)

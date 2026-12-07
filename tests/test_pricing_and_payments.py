@@ -253,17 +253,22 @@ class PaymentFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await get_club_state(88))["trial_paid"], 1)
         self.assertIsNone((await get_club_state(88))["intro_slot"])
 
-    async def test_photo_from_menu_asks_category_then_continues(self) -> None:
+    async def test_photo_from_menu_does_not_ask_category(self) -> None:
         state = _State()
         message = AsyncMock()
         message.photo = [type("Photo", (), {"file_id": "file-1"})()]
         message.text = None
-        await photo_without_category(message, state)
-        self.assertEqual(state.state, BotStates.upload_category)
-        self.assertEqual(state.data["pending_photo_file_id"], "file-1")
-        answer = message.answer.await_args.args[0]
-        self.assertIn("категор", answer.lower())
+        message.media_group_id = None
+        with patch("bot.routers.wardrobe._process_wardrobe_photo", new_callable=AsyncMock) as process:
+            await photo_without_category(message, state)
+        process.assert_awaited_once()
+        self.assertNotEqual(state.state, BotStates.upload_category)
+        answered = [call.args[0] for call in message.answer.await_args_list if call.args]
+        self.assertFalse(any("категор" in text.lower() for text in answered))
 
+        state = _State()
+        await state.update_data(pending_photo_file_id="file-1")
+        await state.set_state(BotStates.upload_category)
         message.text = "👕 Верх"
         with patch("bot.routers.wardrobe._process_wardrobe_photo", new_callable=AsyncMock) as process:
             await set_category(message, state)

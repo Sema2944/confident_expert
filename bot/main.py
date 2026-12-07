@@ -61,14 +61,7 @@ def build_dispatcher(storage=None) -> Dispatcher:
     dispatcher.include_router(survey.router)
     dispatcher.include_router(feedback.router)
 
-    # Universal 🏠 Меню handler — registered last as fallback for any state
     fallback_router = Router(name="fallback_menu")
-
-    @fallback_router.message(F.text == "🏠 Меню", StateFilter("*"))
-    async def go_to_menu(message: Message, state: FSMContext) -> None:
-        from bot.keyboards import menu_keyboard
-        await state.set_state(BotStates.menu)
-        await message.answer("Главное меню:", reply_markup=menu_keyboard())
 
     @fallback_router.message(F.text, StateFilter(default_state, BotStates.menu))
     async def idle_free_text(message: Message, state: FSMContext) -> None:
