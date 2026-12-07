@@ -66,6 +66,20 @@ async def cmd_help(event: MessageCreated):
     await event.message.answer(HELP_MESSAGE)
 
 
+@router.message_created(Command("gender"))
+async def cmd_gender(event: MessageCreated):
+    from bot.routers.outfits import gender_change_text
+    from bot_max.keyboards import gender_keyboard
+
+    sender = event.message.sender if event.message else None
+    user_id = sender.user_id if sender else 0
+    if event.message:
+        await event.message.answer(
+            await gender_change_text(user_id),
+            attachments=[gender_keyboard()],
+        )
+
+
 @router.message_created(Command("menu"))
 async def cmd_menu(event: MessageCreated, context: MemoryContext):
     await context.set_state(MaxStates.menu)

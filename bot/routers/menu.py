@@ -180,6 +180,13 @@ async def cmd_set_city(message: Message, state: FSMContext) -> None:
     await ask_city(message, state)
 
 
+@router.message(Command("gender", ignore_mention=True), StateFilter("*"))
+async def cmd_set_gender(message: Message, state: FSMContext) -> None:
+    from bot.routers.outfits import ask_to_change_gender
+
+    await ask_to_change_gender(message, message.from_user.id)
+
+
 async def _finish_city(message: Message, state: FSMContext, city: str, lat: float | None, lon: float | None) -> None:
     await set_user_location(message.from_user.id, city, lat, lon)
     await state.set_state(BotStates.menu)

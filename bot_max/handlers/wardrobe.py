@@ -413,6 +413,7 @@ def max_wardrobe_keyboard(items: list[dict], code: str = "all", page: int = 0, p
     rows.extend(_number_rows(items, page, None))
     rows.extend(_nav_row(code, page, page_count))
     rows.append([CallbackButton(text="Выбрать несколько", payload=f"wsel:start:{code}:{page}")])
+    rows.append([CallbackButton(text="Силуэт", payload="profile:gender")])
     rows.append([CallbackButton(text="Очистить весь гардероб", payload="wclear:ask")])
     return _inline_kb(rows)
 
@@ -477,6 +478,23 @@ async def _show_max_board(bot, chat_id, user_id: int, code: str, page: int, cont
         await bot.send_message(chat_id=chat_id, text=caption, attachments=[keyboard])
         return
     await send_image_message(bot, chat_id, photo, caption, keyboard, filename="wardrobe.jpg")
+
+
+@router.message_callback(F.callback.payload == "profile:gender")
+async def cb_profile_gender(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    chat_id = _chat_id(event)
+    if not chat_id:
+        return
+    from bot.routers.outfits import gender_change_text
+    from bot_max.keyboards import gender_keyboard
+
+    user_id = event.callback.user.user_id
+    await event.bot.send_message(
+        chat_id=chat_id,
+        text=await gender_change_text(user_id),
+        attachments=[gender_keyboard()],
+    )
 
 
 @router.message_callback(F.callback.payload == "action:wardrobe")

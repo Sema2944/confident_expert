@@ -85,7 +85,7 @@ async def cb_occasion(event: MessageCallback, context: MemoryContext):
     await context.update_data(occasion=occasion)
     chat_id = event.message.recipient.chat_id if event.message else None
     user_id = event.callback.user.user_id
-    if await _ask_gender(event.bot, chat_id, context, "generate"):
+    if await _ask_gender(event.bot, chat_id, context, "generate", user_id):
         return
     from services.weather_service import detect_season_for_user
     season, weather_msg = await detect_season_for_user(user_id)
@@ -108,7 +108,7 @@ async def cb_season(event: MessageCallback, context: MemoryContext):
 
     user_id = event.callback.user.user_id
     chat_id = event.message.recipient.chat_id if event.message else None
-    if await _ask_gender(event.bot, chat_id, context, "generate"):
+    if await _ask_gender(event.bot, chat_id, context, "generate", user_id):
         return
 
     if chat_id:
@@ -123,8 +123,26 @@ def _fit_gender(gender: str | None) -> str | None:
     return gender if gender in {"male", "female"} else None
 
 
-async def _ask_gender(bot, chat_id, context: MemoryContext, kind: str) -> bool:
+async def _profile_gender(user_id: int) -> str | None:
+    try:
+        from bot.storage import get_user_gender
+
+        saved = await get_user_gender(user_id)
+    except Exception:
+        logger.debug("profile gender is unavailable", exc_info=True)
+        return None
+    if saved in {"male", "female", "unspecified"}:
+        return saved
+    return None
+
+
+async def _ask_gender(bot, chat_id, context: MemoryContext, kind: str, user_id: int) -> bool:
+    saved = await _profile_gender(user_id)
     data = await context.get_data()
+    if saved in {"male", "female", "unspecified"}:
+        if data.get("viewer_gender") != saved:
+            await context.update_data(viewer_gender=saved)
+        return False
     if data.get("viewer_gender") in {"male", "female", "unspecified"}:
         return False
     await context.update_data(pending_gender_kind=kind)
@@ -141,7 +159,12 @@ async def _generate_outfit(bot, chat_id, user_id, context: MemoryContext):
     data = await context.get_data()
     occasion = data.get("occasion", "casual")
     season = data.get("season", "all")
-    fit = _fit_gender(data.get("viewer_gender"))
+    gender = data.get("viewer_gender")
+    if gender not in {"male", "female", "unspecified"}:
+        gender = await _profile_gender(user_id)
+        if gender:
+            await context.update_data(viewer_gender=gender)
+    fit = _fit_gender(gender)
 
     items = await get_items(user_id)
     if not items:
@@ -242,7 +265,7 @@ async def cb_reroll(event: MessageCallback, context: MemoryContext):
     user_id = event.callback.user.user_id
     data = await context.get_data()
     chat_id = event.message.recipient.chat_id if event.message else None
-    if await _ask_gender(event.bot, chat_id, context, "reroll"):
+    if await _ask_gender(event.bot, chat_id, context, "reroll", user_id):
         return
     allowed, reason = await can_generate_outfit(user_id)
     if not allowed:
@@ -269,6 +292,9 @@ async def cb_gender(event: MessageCallback, context: MemoryContext):
     await context.update_data(viewer_gender=choice, pending_gender_kind=None)
     chat_id = event.message.recipient.chat_id if event.message else None
     user_id = event.callback.user.user_id
+    from bot.storage import set_user_gender
+
+    await set_user_gender(user_id, choice)
     if kind in {"generate", "reroll"} and data.get("occasion"):
         if kind == "reroll":
             allowed, reason = await can_generate_outfit(user_id)
@@ -295,6 +321,8 @@ async def cb_gaps(event: MessageCallback, context: MemoryContext):
         await event.bot.send_message(chat_id=chat_id, text="Не вижу последний образ. Подбери образ ещё раз.")
         return
     gender = data.get("viewer_gender")
+    if gender not in {"male", "female", "unspecified"}:
+        gender = await _profile_gender(event.callback.user.user_id)
     suggestions = suggest_missing_pieces(
         set(payload),
         issues=list(data.get("last_outfit_issues") or []),

@@ -98,6 +98,7 @@ class GenderFlowTests(unittest.IsolatedAsyncioTestCase):
         state = AsyncMock()
         state.get_data = AsyncMock(return_value={"pending_gender_action": {}})
         state.update_data = AsyncMock()
-        await gender_chosen(callback, state)
+        with patch("bot.routers.outfits.set_user_gender", new=AsyncMock(return_value=True)):
+            await gender_chosen(callback, state)
         state.update_data.assert_awaited()
         self.assertEqual(state.update_data.await_args.kwargs["viewer_gender"], "male")

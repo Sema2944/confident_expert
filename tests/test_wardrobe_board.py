@@ -15,6 +15,7 @@ from bot.routers.wardrobe import (
     wardrobe_board_page,
     wardrobe_clear_ask,
     wardrobe_clear_yes,
+    wardrobe_gender_prompt,
     wardrobe_item_detail,
     wardrobe_select_ask,
     wardrobe_select_cancel,
@@ -211,6 +212,7 @@ class WardrobeBoardTests(unittest.IsolatedAsyncioTestCase):
             "wsel:ask": wardrobe_select_ask,
             "wsel:cancel": wardrobe_select_cancel,
             "wclear:ask": wardrobe_clear_ask,
+            "profile:gender": wardrobe_gender_prompt,
             "wardrobe:item:": wardrobe_item_detail,
             "action:upload": action_upload,
         }

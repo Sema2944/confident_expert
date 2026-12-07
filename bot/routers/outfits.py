@@ -17,10 +17,12 @@ from bot.routers.payment import club_paywall
 from bot.storage import (
     get_items,
     get_user_capsules,
+    get_user_gender,
     is_location_confirmed,
     log_outfit_feedback,
     record_paywall_hit,
     save_outfit_to_history,
+    set_user_gender,
 )
 from config.settings import settings
 from services.subscription_service import (
@@ -281,7 +283,7 @@ async def _generate_and_show_outfit(
         season=season,
         count=count,
         user_id=user_id,
-        viewer_gender=_fit_gender(await _viewer_gender(state)),
+        viewer_gender=_fit_gender(await _viewer_gender(state, user_id)),
     )
 
     if not outfits:
@@ -574,7 +576,11 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         if not callback.message:
             return
 
-        if await pause_for_gender(callback.message, state, {"kind": "reroll"}):
+        if await pause_for_gender(
+            callback.message,
+            state,
+            {"kind": "reroll", "user_id": callback.from_user.id},
+        ):
             return
 
         allowed, reason = await can_generate_outfit(callback.from_user.id)
@@ -618,7 +624,7 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     count=1,
                     user_id=callback.from_user.id,
                     exclude_file_ids=prev_file_ids,
-                    viewer_gender=_fit_gender(await _viewer_gender(state)),
+                    viewer_gender=_fit_gender(await _viewer_gender(state, callback.from_user.id)),
                 )
             except Exception:
                 logging.exception("Reroll generation failed")
@@ -792,7 +798,11 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             )
             return
 
-        if await pause_for_gender(callback.message, state, {"kind": "visualize"}):
+        if await pause_for_gender(
+            callback.message,
+            state,
+            {"kind": "visualize", "user_id": callback.from_user.id},
+        ):
             return
         data = await state.get_data()
 
@@ -822,7 +832,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             description,
             is_premium=is_premium,
             references=brief.references,
-            gender=_fit_gender(data.get("viewer_gender") if isinstance(data, dict) else None),
+            gender=_fit_gender(await _viewer_gender(state, callback.from_user.id)),
         )
         if not mannequin_image:
             # Fallback 1: коллаж из реальных фото
@@ -985,10 +995,32 @@ async def request_outfit(message: Message, state: FSMContext) -> None:
 
 
 _VIEWER_GENDERS = {"male", "female", "unspecified"}
+_GENDER_LABELS = {"male": "мужской", "female": "женский", "unspecified": "не указывать"}
 
 
-async def _viewer_gender(state: FSMContext) -> str | None:
-    data = await state.get_data()
+def _actor_from(value: object) -> int:
+    try:
+        actor = int(value) if value else 0
+    except (TypeError, ValueError):
+        return 0
+    return actor if actor > 0 else 0
+
+
+async def _viewer_gender(state: FSMContext, user_id: int | None = None) -> str | None:
+    """Сначала профиль. Если там пусто — то, что уже есть в этом диалоге."""
+    actor = _actor_from(user_id)
+    if actor:
+        try:
+            saved = await get_user_gender(actor)
+        except Exception:
+            logging.debug("profile gender is unavailable", exc_info=True)
+            saved = None
+        if saved in _VIEWER_GENDERS:
+            return saved
+    try:
+        data = await state.get_data()
+    except Exception:
+        return None
     if not isinstance(data, dict):
         return None
     gender = data.get("viewer_gender")
@@ -1002,7 +1034,15 @@ def _fit_gender(gender: str | None) -> str | None:
 
 async def pause_for_gender(message: Message, state: FSMContext, pending: dict) -> bool:
     """True — вопрос о силуэте уже на экране, подбор и манекен ещё не начаты."""
-    if await _viewer_gender(state):
+    actor = _actor_from(pending.get("user_id")) or _actor_from(_actor_id(message))
+    known = await _viewer_gender(state, actor)
+    if known:
+        try:
+            data = await state.get_data()
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get("viewer_gender") not in _VIEWER_GENDERS:
+            await state.update_data(viewer_gender=known)
         return False
     await state.update_data(pending_gender_action=pending)
     await message.answer(
@@ -1010,6 +1050,26 @@ async def pause_for_gender(message: Message, state: FSMContext, pending: dict) -
         reply_markup=gender_keyboard(),
     )
     return True
+
+
+async def gender_change_text(user_id: int) -> str:
+    """Текст смены силуэта. Клавиатуру клеит Telegram или MAX отдельно."""
+    current = None
+    actor = _actor_from(user_id)
+    if actor:
+        try:
+            current = await get_user_gender(actor)
+        except Exception:
+            logging.debug("profile gender is unavailable", exc_info=True)
+            current = None
+    if current in _GENDER_LABELS:
+        return f"Сейчас силуэт: {_GENDER_LABELS[current]}. Выбери другой, если хочешь сменить."
+    return "Какой силуэт тебе ближе? Потом его можно сменить."
+
+
+async def ask_to_change_gender(message: Message, user_id: int) -> None:
+    """Смена силуэта. Отдельного экрана профиля нет: кнопка в гардеробе и команда /gender."""
+    await message.answer(await gender_change_text(user_id), reply_markup=gender_keyboard())
 
 
 async def pause_for_city(message: Message, state: FSMContext, user_id: int, pending: dict) -> bool:
@@ -1104,7 +1164,7 @@ async def _generate_from_occasion(message: Message, state: FSMContext, occasion:
             alternative = [item for item in items if item.get("id") != exclude_id]
             if alternative:
                 pool = alternative
-        fit = _fit_gender(await _viewer_gender(state))
+        fit = _fit_gender(await _viewer_gender(state, user_id))
         base_item = outfit_service.pick_base_item(pool, season, occasion=occasion, viewer_gender=fit)
         if base_item is None and pool is not items:
             base_item = outfit_service.pick_base_item(items, season, occasion=occasion, viewer_gender=fit)
@@ -1182,6 +1242,9 @@ async def gender_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     pending = dict(data.get("pending_gender_action") or {}) if isinstance(data, dict) else {}
     await state.update_data(viewer_gender=choice, pending_gender_action=None)
+    actor = _actor_from(pending.get("user_id")) or _actor_from(callback.from_user.id if callback.from_user else 0)
+    if actor:
+        await set_user_gender(actor, choice)
     kind = pending.get("kind")
     user_id = int(pending.get("user_id") or callback.from_user.id)
     if kind == "occasion":
@@ -1308,7 +1371,7 @@ async def _generate_and_show_multi_outfits(
         count=3,
         user_id=user_id,
         base_is_auto=base_is_auto,
-        viewer_gender=_fit_gender(await _viewer_gender(state)),
+        viewer_gender=_fit_gender(await _viewer_gender(state, user_id)),
     )
 
     if not outfits:
@@ -1505,7 +1568,7 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
         filtered_items,
         season,
         occasion=occasion,
-        viewer_gender=_fit_gender(await _viewer_gender(state)),
+        viewer_gender=_fit_gender(await _viewer_gender(state, user_id)),
     )
     if not base_item:
         await callback.message.answer("Не удалось выбрать базовую вещь.", reply_markup=menu_keyboard())
@@ -1624,7 +1687,7 @@ async def outfit_gaps(callback: CallbackQuery, state: FSMContext) -> None:
     chosen = multi[number - 1] or {}
     details = chosen.get("items_details") or {}
     slots = set(details) or set((chosen.get("items_payload") or {}))
-    gender = data.get("viewer_gender")
+    gender = await _viewer_gender(state, callback.from_user.id)
     suggestions = suggest_missing_pieces(
         slots,
         issues=list(chosen.get("issues") or []),

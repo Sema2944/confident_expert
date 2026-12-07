@@ -34,6 +34,7 @@ from bot.storage import (
     get_category_counts,
     get_items,
     get_user_capsules,
+    get_user_gender,
     _is_automatic_item_name,
     get_wardrobe_stats,
     remove_item_from_capsule,
@@ -615,6 +616,7 @@ def wardrobe_board_keyboard(
             InlineKeyboardButton(text="Выбрать несколько", callback_data=f"wsel:start:{code}:{page}")
         ])
     rows.append([InlineKeyboardButton(text="Очистить весь гардероб", callback_data="wclear:ask")])
+    rows.append([InlineKeyboardButton(text="Силуэт", callback_data="profile:gender")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1516,6 +1518,16 @@ async def wardrobe_list(message: Message, state: FSMContext) -> None:
     await _render_wardrobe_overview(message=message, user_id=message.from_user.id)
 
 
+@router.callback_query(F.data == "profile:gender")
+async def wardrobe_gender_prompt(callback: CallbackQuery) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    from bot.routers.outfits import ask_to_change_gender
+
+    await ask_to_change_gender(callback.message, callback.from_user.id)
+
+
 @router.callback_query(F.data.startswith("item:delete:"))
 async def ask_delete_wardrobe_item(callback: CallbackQuery) -> None:
     await _safe_answer(callback)
@@ -2211,6 +2223,23 @@ def _capsule_page_keyboard(capsule_id: int, items: list[dict], page: int) -> Inl
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+async def _profile_gender(user_id: int, state: FSMContext | None = None) -> str | None:
+    """Сохранённый пол. Пока в профиле пусто, берём ответ из текущего диалога."""
+    try:
+        saved = await get_user_gender(user_id)
+    except Exception:
+        logging.debug("profile gender is unavailable", exc_info=True)
+        saved = None
+    if saved in {"male", "female", "unspecified"}:
+        return saved
+    if state is None:
+        return None
+    data = await state.get_data()
+    if isinstance(data, dict) and data.get("viewer_gender") in {"male", "female", "unspecified"}:
+        return data.get("viewer_gender")
+    return None
+
+
 def _visible_capsule_items(items: list[dict], gender: str | None) -> list[dict]:
     from services.gender_fit import item_fits_viewer
 
@@ -2304,8 +2333,7 @@ async def capsule_auto_create(callback: CallbackQuery, state: FSMContext) -> Non
     if not callback.message:
         return
     from services.capsule_service import auto_create_capsules
-    data = await state.get_data()
-    gender = data.get("viewer_gender") if isinstance(data, dict) else None
+    gender = await _profile_gender(callback.from_user.id, state)
     fit = gender if gender in {"male", "female"} else None
     created = await auto_create_capsules(callback.from_user.id, viewer_gender=fit)
     if not created:
@@ -2367,8 +2395,7 @@ async def capsule_view(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.answer("Капсула не найдена.")
         return
     items = await get_capsule_items(user_id, capsule_id)
-    data = await state.get_data()
-    gender = data.get("viewer_gender") if isinstance(data, dict) else None
+    gender = await _profile_gender(user_id, state)
     await _show_capsule(callback.message, user_id, capsule, items, page, gender)
 
 
