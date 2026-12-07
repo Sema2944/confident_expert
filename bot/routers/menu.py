@@ -113,7 +113,7 @@ async def legacy_menu_button(message: Message, state: FSMContext) -> None:
 
 @router.message(
     F.text.in_(STALE_REPLY_TEXTS),
-    ~StateFilter(BotStates.upload_category, BotStates.request_occasion, BotStates.request_season),
+    ~StateFilter(BotStates.upload_category, BotStates.request_occasion),
 )
 async def stale_reply_button(message: Message, state: FSMContext) -> None:
     await show_fresh_menu(message, state)

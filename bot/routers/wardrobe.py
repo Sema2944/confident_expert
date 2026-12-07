@@ -19,7 +19,7 @@ from bot.keyboards import (
     after_upload_keyboard, category_keyboard, menu_keyboard, photo_upload_keyboard,
     wardrobe_view_keyboard, confirm_ai_keyboard, manual_category_keyboard,
     subcategory_keyboard, color_keyboard, season_inline_keyboard, formality_keyboard,
-    wardrobe_filter_keyboard, capsule_list_keyboard, capsule_detail_keyboard,
+    capsule_list_keyboard, capsule_detail_keyboard,
     capsule_add_item_keyboard, capsule_item_keyboard, after_upload_capsule_keyboard,
 )
 from config.settings import settings
@@ -1460,12 +1460,6 @@ async def manual_back_to_season(callback: CallbackQuery, state: FSMContext) -> N
     await callback.message.answer("Выберите сезон:", reply_markup=season_inline_keyboard())
 
 
-@router.message(BotStates.upload_photos, F.text == "🏠 Меню")
-async def back_to_menu_from_upload(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.menu)
-    await message.answer("Главное меню:", reply_markup=menu_keyboard())
-
-
 @router.message(BotStates.upload_photos)
 async def upload_photo_prompt(message: Message, state: FSMContext) -> None:
     from bot.routers.menu import leave_navigation_text
@@ -1629,13 +1623,6 @@ async def handle_price_input(message: Message, state: FSMContext) -> None:
         await message.answer(f"Цена обновлена: {price:,} ₽".replace(",", " "))
     else:
         await message.answer("Не удалось обновить цену. Попробуйте снова.")
-
-
-@router.message(BotStates.wardrobe_view, F.text == "🏠 Меню")
-async def wardrobe_back_to_menu(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.menu)
-    await state.update_data(rename_item_id=None)
-    await message.answer("Главное меню:", reply_markup=menu_keyboard())
 
 
 @router.message(BotStates.wardrobe_view, WardrobeRenamePending(), F.text)
@@ -1963,89 +1950,6 @@ async def wardrobe_item_detail(callback: CallbackQuery) -> None:
             f"📸 Фото недоступно\n{caption}",
             reply_markup=_item_detail_keyboard(item_id),
         )
-
-
-# ── Task 13: фильтрация и сортировка гардероба ──────────────────
-
-
-async def _show_items_page(message: Message, items: list[dict], label: str, page: int = 0, user_id: int | None = None) -> None:
-    """Показать страницу из 5 вещей (текстовые карточки)."""
-    page_size = 5
-    start = page * page_size
-    page_items = items[start:start + page_size]
-    total = len(items)
-
-    header = f"{label}: {total} вещ{'ь' if total == 1 else 'и' if 2 <= total <= 4 else 'ей'}"
-    await message.answer(header)
-
-    owner_id = user_id if user_id is not None else message.from_user.id
-    for item in page_items:
-        caption = _build_item_caption(item)
-        price = item.get("price") or 0
-        if price:
-            caption += f"\n💰 {_format_price(price)}"
-        keyboard = _item_actions_keyboard(int(item["id"]), cutout_ok=item.get("cutout_status") == "ok")
-        sent = await _send_item_preview(message, user_id=owner_id, item=item, caption=caption, reply_markup=keyboard)
-        if sent is None:
-            await message.answer(caption, reply_markup=keyboard)
-
-    # Показать ещё
-    if start + page_size < total:
-        remaining = total - start - page_size
-        await message.answer(
-            f"Показано {min(page_size, total)} из {total}. Ещё {remaining} вещей.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"Показать ещё ({remaining})", callback_data=f"wpage:{page+1}:{label}")]
-            ]),
-        )
-
-
-@router.callback_query(F.data.startswith("wfilter:"))
-async def wardrobe_filter(callback: CallbackQuery) -> None:
-    await _safe_answer(callback)
-    if not callback.message:
-        return
-    user_id = callback.from_user.id
-    items = await get_items(user_id)
-
-    filter_key = callback.data.split(":", 1)[1]
-
-    if filter_key == "all":
-        filtered = items
-        label = "📋 Все вещи"
-    elif filter_key.startswith("s:"):
-        season = filter_key.split(":")[1]
-        filtered = [i for i in items if (i.get("season") or "").lower() == season]
-        label = {"winter": "❄️ Зимние", "demi": "🍂 Демисезон", "summer": "☀️ Летние"}.get(season, season)
-    else:
-        filtered = [i for i in items if i.get("category") == filter_key]
-        label = CATEGORY_LABELS_RU.get(filter_key, filter_key)
-
-    if not filtered:
-        await callback.message.answer(f"{label}: пусто")
-        return
-
-    await _show_items_page(callback.message, filtered, label, page=0, user_id=callback.from_user.id)
-
-
-@router.callback_query(F.data.startswith("wsort:"))
-async def wardrobe_sort(callback: CallbackQuery) -> None:
-    await _safe_answer(callback)
-    if not callback.message:
-        return
-    items = await get_items(callback.from_user.id)
-
-    sort_key = callback.data.split(":")[1]
-    if sort_key == "price_desc":
-        items = sorted(items, key=lambda x: x.get("price") or 0, reverse=True)
-        label = "💰 По цене (дорогие → дешёвые)"
-    elif sort_key == "date_desc":
-        items = sorted(items, key=lambda x: x.get("created_at") or "", reverse=True)
-        label = "🕐 Новые первые"
-    else:
-        label = "📋 Все вещи"
-
-    await _show_items_page(callback.message, items, label, page=0, user_id=callback.from_user.id)
 
 
 # ── /check — проверка совместимости двух вещей ──────────────────

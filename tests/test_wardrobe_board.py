@@ -206,3 +206,27 @@ class WardrobeBoardTests(unittest.IsolatedAsyncioTestCase):
         source = inspect.getsource(_show_wardrobe_board) + inspect.getsource(_render_wardrobe_overview)
         self.assertNotIn("/item_", source)
         self.assertIn("wboard:", inspect.getsource(wardrobe_board_page))
+
+    def test_dead_wardrobe_callbacks_are_gone(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        wardrobe = (root / "bot/routers/wardrobe.py").read_text()
+        keyboards = (root / "bot/keyboards.py").read_text()
+        outfits = (root / "bot/routers/outfits.py").read_text()
+        main = (root / "bot/main.py").read_text()
+        self.assertNotIn("/item_", wardrobe)
+        self.assertNotIn("wpage:", wardrobe)
+        self.assertNotIn("wfilter:", wardrobe)
+        self.assertNotIn("wsort:", wardrobe)
+        self.assertNotIn("def wardrobe_filter_keyboard", keyboards)
+        self.assertNotIn("def more_menu_keyboard", keyboards)
+        self.assertNotIn("def season_keyboard", keyboards)
+        self.assertNotIn("def base_item_select_keyboard", keyboards)
+        self.assertNotIn("def season_picked", outfits)
+        self.assertNotIn("def set_season", outfits)
+        self.assertNotIn("def _show_base_selection", outfits)
+        self.assertIn("base:item:", outfits)
+        self.assertIn("base:auto:", outfits)
+        self.assertNotIn('F.text == "🏠 Меню"', wardrobe)
+        self.assertNotIn('F.text == "🏠 Меню"', main)

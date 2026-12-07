@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from bot.keyboards import base_item_select_keyboard, outfit_choice_keyboard, outfit_reaction_keyboard
+from bot.keyboards import outfit_choice_keyboard, outfit_reaction_keyboard
 from bot.routers import outfits
 from bot.utils.translate import format_item_with_color, item_label
 
@@ -44,14 +44,6 @@ class ItemLabelTests(unittest.TestCase):
 
     def test_format_item_with_color_never_unknown(self) -> None:
         self.assertNotIn("Unknown", format_item_with_color("unknown", "unknown", "unknown"))
-
-    def test_base_select_keyboard_has_no_unknown(self) -> None:
-        markup = base_item_select_keyboard(
-            [{"id": 1, "type": "unknown", "primary_color": "unknown", "category": "top"}], "casual"
-        )
-        texts = [b.text for b in _buttons(markup)]
-        self.assertIn("👕 Верх", texts)
-        self.assertFalse(any("Unknown" in text for text in texts))
 
 
 class BuyAndHistoryTests(unittest.IsolatedAsyncioTestCase):
