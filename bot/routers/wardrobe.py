@@ -55,6 +55,7 @@ from services.wardrobe_sections import (
     item_display_name,
     placed_message,
     moved_message,
+    _things_word,
     recognized_category,
     section_name,
 )
@@ -498,6 +499,32 @@ def _board_code(category: str | None) -> str:
     return category or "all"
 
 
+def _payload_int(value: object) -> int | None:
+    text = str(value).strip() if value is not None else ""
+    if not text.isdigit():
+        return None
+    return int(text)
+
+
+_BOARD_CODES = {code for code, _label in WARDROBE_FILTERS}
+_PLACE_CODES = {code for code, _label in PLACE_SECTIONS}
+
+
+async def _unparsed(callback: CallbackQuery) -> None:
+    if callback.message:
+        await callback.message.answer("Не поняла")
+
+
+async def _close_confirm(callback: CallbackQuery, text: str) -> None:
+    """Убирает кнопки «Да/Нет», чтобы старое подтверждение не сработало ещё раз."""
+    if not callback.message:
+        return
+    try:
+        await callback.message.edit_text(text, reply_markup=None)
+    except Exception:
+        logging.exception("Confirm edit failed")
+
+
 def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
     """Стереть фото и вырезку. Ошибка S3 не должна срывать ответ пользователю."""
     try:
@@ -602,7 +629,12 @@ async def _selected_ids(state: FSMContext | None) -> set[int]:
     if state is None:
         return set()
     data = await state.get_data()
-    return {int(item_id) for item_id in (data.get("pending_selection") or [])}
+    found: set[int] = set()
+    for item_id in (data.get("pending_selection") or []):
+        parsed = _payload_int(item_id)
+        if parsed is not None:
+            found.add(parsed)
+    return found
 
 
 async def _show_wardrobe_board(
@@ -695,7 +727,11 @@ async def _current_board(state: FSMContext) -> tuple[str | None, int]:
     data = await state.get_data()
     view = data.get("pending_board_view") or {}
     code = str(view.get("category") or "all")
-    page = int(view.get("page") or 0)
+    if code not in _BOARD_CODES:
+        code = "all"
+    page = _payload_int(view.get("page"))
+    if page is None:
+        page = 0
     category = None if code == "all" else code
     return category, page
 
@@ -1079,7 +1115,11 @@ async def misplace_item(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    item_id = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    item_id = _payload_int(parts[1]) if len(parts) == 2 else None
+    if item_id is None:
+        await _unparsed(callback)
+        return
     await callback.message.answer("Куда положить?", reply_markup=_section_keyboard(f"wset:{item_id}"))
 
 
@@ -1090,13 +1130,14 @@ async def move_item_to_section(callback: CallbackQuery, state: FSMContext) -> No
         return
     parts = callback.data.split(":")
     if len(parts) != 3:
+        await _unparsed(callback)
         return
-    _prefix, item_id, category = parts
-    allowed = {code for code, _label in PLACE_SECTIONS}
-    if category not in allowed:
-        await callback.message.answer("Не понял раздел.")
+    item_id = _payload_int(parts[1])
+    category = parts[2]
+    if item_id is None or category not in _PLACE_CODES:
+        await _unparsed(callback)
         return
-    updated = await update_item_category(callback.from_user.id, int(item_id), category)
+    updated = await update_item_category(callback.from_user.id, item_id, category)
     if not updated:
         await callback.message.answer("Не нашла эту вещь.")
         return
@@ -1108,11 +1149,11 @@ async def place_into_section(callback: CallbackQuery, state: FSMContext) -> None
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    category = callback.data.split(":", 1)[1]
-    allowed = {code for code, _label in PLACE_SECTIONS}
-    if category not in allowed:
-        await callback.message.answer("Не понял раздел.")
+    parts = callback.data.split(":")
+    if len(parts) != 2 or parts[1] not in _PLACE_CODES:
+        await _unparsed(callback)
         return
+    category = parts[1]
     data = await state.get_data()
     pending = dict(data.get("pending_place") or {})
     analysis_payload = dict(pending.get("analysis") or {})
@@ -1739,10 +1780,18 @@ async def wardrobe_board_page(callback: CallbackQuery, state: FSMContext) -> Non
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    _prefix, code, page_text = callback.data.split(":", 2)
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await _unparsed(callback)
+        return
+    code = parts[1]
+    page = _payload_int(parts[2])
+    if page is None or code not in _BOARD_CODES:
+        await _unparsed(callback)
+        return
     category = None if code == "all" else code
     await _show_wardrobe_board(
-        callback.message, callback.from_user.id, category, int(page_text), state,
+        callback.message, callback.from_user.id, category, page, state,
     )
 
 
@@ -1751,11 +1800,19 @@ async def wardrobe_select_start(callback: CallbackQuery, state: FSMContext) -> N
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    _name, _action, code, page_text = callback.data.split(":", 3)
+    parts = callback.data.split(":")
+    if len(parts) != 4 or parts[1] != "start":
+        await _unparsed(callback)
+        return
+    code = parts[2]
+    page = _payload_int(parts[3])
+    if page is None or code not in _BOARD_CODES:
+        await _unparsed(callback)
+        return
     await state.update_data(pending_selection=[])
     category = None if code == "all" else code
     await _show_wardrobe_board(
-        callback.message, callback.from_user.id, category, int(page_text), state, selecting=True,
+        callback.message, callback.from_user.id, category, page, state, selecting=True,
     )
 
 
@@ -1764,7 +1821,14 @@ async def wardrobe_select_toggle(callback: CallbackQuery, state: FSMContext) -> 
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    item_id = int(callback.data.rsplit(":", 1)[-1])
+    parts = callback.data.split(":")
+    if len(parts) != 3 or parts[1] != "toggle":
+        await _unparsed(callback)
+        return
+    item_id = _payload_int(parts[2])
+    if item_id is None:
+        await _unparsed(callback)
+        return
     selected = await _selected_ids(state)
     if item_id in selected:
         selected.remove(item_id)
@@ -1796,8 +1860,9 @@ async def wardrobe_select_ask(callback: CallbackQuery, state: FSMContext) -> Non
     if not selected:
         await callback.message.answer("Сначала отметь номера.")
         return
+    await state.update_data(pending_confirm="wsel")
     await callback.message.answer(
-        f"Удалить {len(selected)} вещей?",
+        f"Удалить {len(selected)} {_things_word(len(selected))}?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Да", callback_data="wsel:yes"),
             InlineKeyboardButton(text="Нет", callback_data="wsel:no"),
@@ -1810,6 +1875,8 @@ async def wardrobe_select_keep(callback: CallbackQuery, state: FSMContext) -> No
     await _safe_answer(callback)
     if not callback.message:
         return
+    await state.update_data(pending_confirm=None)
+    await _close_confirm(callback, "Хорошо, не удаляю")
     category, page = await _current_board(state)
     await _show_wardrobe_board(
         callback.message, callback.from_user.id, category, page, state, selecting=True,
@@ -1821,26 +1888,35 @@ async def wardrobe_select_delete(callback: CallbackQuery, state: FSMContext) -> 
     await _safe_answer(callback)
     if not callback.message:
         return
+    data = await state.get_data()
+    if data.get("pending_confirm") != "wsel":
+        await _close_confirm(callback, "Удалено")
+        return
     selected = sorted(await _selected_ids(state))
+    await state.update_data(pending_confirm=None, pending_selection=None)
+    if not selected:
+        await _close_confirm(callback, "Удалено")
+        return
     removed: list[int] = []
     for item_id in selected:
         if await delete_item_by_id(user_id=callback.from_user.id, item_id=item_id):
             removed.append(item_id)
     _purge_stored_photos(callback.from_user.id, removed)
-    await state.update_data(pending_selection=None)
-    await callback.message.answer(f"Удалила {len(removed)}.")
+    await _close_confirm(callback, "Удалено")
+    await callback.message.answer(f"Удалила {len(removed)} {_things_word(len(removed))}.")
     category, page = await _current_board(state)
     await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
 
 
 @router.callback_query(F.data == "wclear:ask")
-async def wardrobe_clear_ask(callback: CallbackQuery) -> None:
+async def wardrobe_clear_ask(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_answer(callback)
     if not callback.message:
         return
     total = len(await get_items(callback.from_user.id))
+    await state.update_data(pending_confirm="wclear")
     await callback.message.answer(
-        f"Удалить все {total} вещей?",
+        f"Удалить все {total} {_things_word(total)}?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Да", callback_data="wclear:yes"),
             InlineKeyboardButton(text="Нет", callback_data="wclear:no"),
@@ -1853,6 +1929,8 @@ async def wardrobe_clear_cancel(callback: CallbackQuery, state: FSMContext) -> N
     await _safe_answer(callback)
     if not callback.message:
         return
+    await state.update_data(pending_confirm=None)
+    await _close_confirm(callback, "Хорошо, не удаляю")
     category, page = await _current_board(state)
     await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
 
@@ -1862,9 +1940,19 @@ async def wardrobe_clear_yes(callback: CallbackQuery, state: FSMContext) -> None
     await _safe_answer(callback)
     if not callback.message:
         return
+    data = await state.get_data()
+    if data.get("pending_confirm") != "wclear":
+        await _close_confirm(callback, "Удалено")
+        return
+    await state.update_data(pending_confirm=None, pending_selection=None)
+    items = await get_items(callback.from_user.id)
+    if not items:
+        await _close_confirm(callback, "Удалено")
+        await _render_wardrobe_overview(callback.message, callback.from_user.id, state)
+        return
     removed = await clear_user_items(callback.from_user.id)
     _purge_stored_photos(callback.from_user.id, removed)
-    await state.update_data(pending_selection=None)
+    await _close_confirm(callback, "Удалено")
     await _render_wardrobe_overview(callback.message, callback.from_user.id, state)
 
 
@@ -1927,9 +2015,16 @@ async def wardrobe_item_detail(callback: CallbackQuery) -> None:
         await callback.answer()
     except Exception:
         pass
-    if not callback.message:
+    if not callback.message or not callback.data:
         return
-    item_id = int(callback.data.split(":", 2)[2])
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await _unparsed(callback)
+        return
+    item_id = _payload_int(parts[2])
+    if item_id is None:
+        await _unparsed(callback)
+        return
     user_id = callback.from_user.id
     items = await get_items(user_id)
     item = next((i for i in items if int(i["id"]) == item_id), None)
