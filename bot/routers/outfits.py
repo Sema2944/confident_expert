@@ -70,6 +70,19 @@ OCCASION_TITLES = {
     "casual": "Образ",
 }
 
+
+def _items_word(count: int) -> str:
+    tail = count % 100
+    if 11 <= tail <= 14:
+        word = "вещей"
+    elif count % 10 == 1:
+        word = "вещь"
+    elif 2 <= count % 10 <= 4:
+        word = "вещи"
+    else:
+        word = "вещей"
+    return f"{count} {word}"
+
 COMPLIMENTS = [
     "Это спокойный и аккуратный вариант.",
     "Хороший баланс цвета.",
@@ -637,7 +650,7 @@ async def visualize_outfit_from_list(callback: CallbackQuery, state: FSMContext)
     data = await state.get_data()
     resolved = payload_for_multi_visualize(data.get("multi_outfits") or [], number)
     if not resolved:
-        await callback.message.answer("Не вижу этот образ для визуализации.")
+        await callback.message.answer("Не вижу этот образ. Подбери образы ещё раз.")
         return
     items_payload, image_prompt = resolved
     chosen = (data.get("multi_outfits") or [])[number - 1] or {}
@@ -703,7 +716,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         data = await state.get_data()
         items_payload = data.get("last_outfit_items_payload")
         if not items_payload:
-            await callback.message.answer("Не вижу последний образ для визуализации.")
+            await callback.message.answer("Не вижу последний образ. Подбери образ ещё раз.")
             return
 
         user = await get_or_create_user(callback.from_user.id)
@@ -714,7 +727,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             await record_paywall_hit(callback.from_user.id)
             text, keyboard = await club_paywall(callback.from_user.id)
             await callback.message.answer(
-                "✨ Визуализация на манекене входит в клуб.\n\n" + text,
+                "👗 Образ на манекене входит в клуб.\n\n" + text,
                 reply_markup=keyboard,
             )
             return
@@ -722,7 +735,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         if await _stop_weak_mannequin(callback, state, data, items_payload):
             return
 
-        await callback.message.answer("Готовлю визуализацию на манекене… Это займёт 15–30 секунд.")
+        await callback.message.answer("Собираю образ на манекене… Это займёт 15–30 секунд.")
 
         brief = await describe_items_for_mannequin(callback.message.bot, items_payload)
         description = brief.description
@@ -738,7 +751,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     )
                     await _log_outfit_event("outfit_visualize", callback.message, user_id=callback.from_user.id)
                     return
-            await callback.message.answer("Не удалось подготовить визуализацию. Попробуйте чуть позже.")
+            await callback.message.answer("Не удалось собрать образ на манекене. Попробуйте чуть позже.")
             return
 
         mannequin_image = await generate_mannequin_image(
@@ -765,8 +778,8 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                 await safe_answer_photo(callback.message,
                     photo=BufferedInputFile(collage, filename="outfit_collage.png"),
                     caption=(
-                        "Визуализация на манекене сейчас не получилась. "
-                        "Вот коллаж из ваших вещей. Можно нажать «✨ Визуализация» ещё раз."
+                        "Образ на манекене сейчас не получился. "
+                        "Вот коллаж из ваших вещей. Можно нажать «👗 Образ на манекене» ещё раз."
                     ),
                 )
                 await _log_outfit_event(
@@ -784,13 +797,13 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     )
                     await _log_outfit_event("outfit_visualize", callback.message, user_id=callback.from_user.id)
                     return
-            await callback.message.answer("Не удалось подготовить визуализацию. Попробуйте чуть позже.")
+            await callback.message.answer("Не удалось собрать образ на манекене. Попробуйте чуть позже.")
             return
 
         mannequin_count = await increment_mannequin_free_count(callback.from_user.id)
         quality_note = ""
         if not is_premium and not settings.free_test_mode:
-            quality_note = "\n\n💎 С подпиской — визуализация в премиум-качестве"
+            quality_note = "\n\n💎 С подпиской — образ на манекене в премиум-качестве"
         remaining_note = ""
         limit = int(settings.free_mannequin_limit or 0)
         if settings.free_test_mode and not is_premium and limit > 0:
@@ -798,7 +811,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             remaining_note = f"\n\nОсталось {left} бесплатных манекенов"
         await safe_answer_photo(callback.message,
             photo=BufferedInputFile(mannequin_image, filename="mannequin_outfit.png"),
-            caption=f"✨ Твой образ на манекене — фронт и профиль{quality_note}{remaining_note}",
+            caption=f"👗 Твой образ на манекене{quality_note}{remaining_note}",
         )
         await _log_outfit_event(
             "outfit_visualize", callback.message, user_id=callback.from_user.id, premium=is_premium
@@ -1063,13 +1076,10 @@ async def _generate_and_show_multi_outfits(
     base_cat_emoji = {"onepiece": "👔", "bottom": "👖", "top": "👕", "outerwear": "🧥"}.get(
         normalize_category(base_item.get("category")), "📦"
     )
-    from bot.utils.translate import format_item_with_color
-    base_label = format_item_with_color(
-        base_item.get("display_name") or base_item.get("type"),
-        base_item.get("primary_color") or "",
-        base_item.get("type"),
-    )
-    await message.answer(f"{base_cat_emoji} Базовая вещь: {base_label}".strip())
+    from bot.utils.translate import item_label
+    base_label = item_label(base_item)
+    if base_label:
+        await message.answer(f"{base_cat_emoji} Базовая вещь: {base_label}")
 
     # Store outfits in state for later pick
     outfits_data = []
@@ -1114,7 +1124,7 @@ async def _generate_and_show_multi_outfits(
     await state.set_state(BotStates.menu)
 
     await message.answer(
-        "Какой нравится?",
+        "Какой нравится? Цифра — выбрать образ, 👗 — показать его на манекене.",
         reply_markup=outfit_choice_keyboard(len(outfits)),
     )
 
@@ -1316,18 +1326,16 @@ async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.message.answer("Не удалось определить вещи в образе.")
         return
 
-    _CAT_EMOJI = {"top": "👕", "bottom": "👖", "outerwear": "🧥", "shoes": "👟", "onepiece": "👔", "accessories": "🧢"}
+    _CAT_EMOJI = {
+        "top": "👕", "bottom": "👖", "outerwear": "🧥", "shoes": "👟",
+        "onepiece": "👔", "dress": "👗", "accessories": "🧢",
+    }
+    from bot.utils.translate import item_label
 
     for cat, detail in items_details.items():
-        display = detail.get("display_name") or ""
-        item_type = detail.get("type") or ""
-        color = detail.get("primary_color") or ""
-
-        from bot.utils.translate import format_colored_item_name
-        label = format_colored_item_name(color, display or item_type) or cat
-
+        label = item_label({**detail, "category": cat})
         if not label:
-            label = cat
+            continue
 
         search_q = f"{label} женский".strip()
         emoji = _CAT_EMOJI.get(cat, "📦")
@@ -1414,11 +1422,13 @@ async def cmd_outfit_history(message: Message) -> None:
 
     lines = ["📅 Твои образы за неделю:\n"]
     for i, entry in enumerate(history[:7], 1):
-        date = entry["created_at"][:10] if entry.get("created_at") else "?"
-        occasion = entry.get("occasion", "?")
+        raw_date = str(entry.get("created_at") or "")[:10]
+        date = ".".join(reversed(raw_date.split("-"))) if raw_date.count("-") == 2 else raw_date
+        occasion = OCCASION_TITLES.get(str(entry.get("occasion") or ""), "Образ")
         liked = " ❤️" if entry.get("liked") else ""
         items_count = len(entry.get("outfit_items", []))
-        lines.append(f"{i}. {date} — {occasion}, {items_count} вещей{liked}")
+        head = f"{date} — {occasion}" if date else occasion
+        lines.append(f"{i}. {head}, {_items_word(items_count)}{liked}")
 
     await message.answer("\n".join(lines))
 

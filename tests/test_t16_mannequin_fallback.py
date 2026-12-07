@@ -54,7 +54,7 @@ class _VisualizeCase(unittest.IsolatedAsyncioTestCase):
         })
         return state
 
-    async def _visualize(self, *, description: str, collage: bytes | None):
+    async def _visualize(self, *, description: str, collage: bytes | None, mannequin: bytes | None = None):
         callback = self._callback()
         stylize = AsyncMock(return_value=b"stylized")
         with patch.object(settings, "free_test_mode", True), patch.object(
@@ -63,7 +63,7 @@ class _VisualizeCase(unittest.IsolatedAsyncioTestCase):
             "bot.routers.outfits.describe_items_for_mannequin",
             new=AsyncMock(return_value=MannequinBrief(description, [("top", b"jpg")])),
         ), patch(
-            "bot.routers.outfits.generate_mannequin_image", new=AsyncMock(return_value=None)
+            "bot.routers.outfits.generate_mannequin_image", new=AsyncMock(return_value=mannequin)
         ), patch(
             "bot.routers.outfits.outfit_image_service.render_outfit_image",
             new=AsyncMock(return_value=collage),
@@ -87,8 +87,9 @@ class MannequinFallbackTests(_VisualizeCase):
     async def test_failed_mannequin_shows_honest_collage(self) -> None:
         callback, stylize, logs = await self._visualize(description="", collage=b"collage")
         caption = callback.message.answer_photo.await_args.kwargs["caption"]
-        self.assertIn("не получилась", caption)
-        self.assertIn("ещё раз", caption)
+        self.assertIn("не получился", caption)
+        self.assertIn("Можно нажать «👗 Образ на манекене» ещё раз.", caption)
+        self.assertNotIn("Визуализац", caption)
         self.assertNotIn("временно недоступна", caption)
         stylize.assert_not_awaited()
         events = [line for line in logs if "outfit_event" in line]
@@ -100,11 +101,20 @@ class MannequinFallbackTests(_VisualizeCase):
         stylize.assert_not_awaited()
         callback.message.answer_photo.assert_not_awaited()
         texts = [call.args[0] for call in callback.message.answer.await_args_list if call.args]
-        self.assertIn("Не удалось подготовить визуализацию. Попробуйте чуть позже.", texts)
+        self.assertIn("Не удалось собрать образ на манекене. Попробуйте чуть позже.", texts)
+        self.assertIn("Собираю образ на манекене… Это займёт 15–30 секунд.", texts)
 
     async def test_described_outfit_may_still_stylize(self) -> None:
         _callback, stylize, _logs = await self._visualize(description="striped sweater", collage=None)
         stylize.assert_awaited_once()
+
+    async def test_mannequin_caption(self) -> None:
+        callback, _stylize, _logs = await self._visualize(
+            description="striped sweater", collage=None, mannequin=b"png"
+        )
+        caption = callback.message.answer_photo.await_args.kwargs["caption"]
+        self.assertTrue(caption.startswith("👗 Твой образ на манекене"))
+        self.assertNotIn("фронт и профиль", caption)
 
 
 class OutfitEventUserIdTests(unittest.IsolatedAsyncioTestCase):
