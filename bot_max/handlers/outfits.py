@@ -9,7 +9,7 @@ from maxapi.types import MessageCreated, MessageCallback
 
 from bot.storage import get_items, log_outfit_feedback, save_outfit_to_history
 from bot_max.keyboards import (
-    menu_keyboard, occasion_keyboard, season_keyboard,
+    menu_keyboard, occasion_keyboard,
     outfit_reaction_keyboard, back_to_menu_keyboard,
 )
 from bot_max.states import MaxStates
@@ -79,34 +79,16 @@ async def cb_occasion(event: MessageCallback, context: MemoryContext):
     await event.answer()
     occasion = event.callback.payload.split(":", 1)[1]
     await context.update_data(occasion=occasion)
-    await context.set_state(MaxStates.request_season)
-
     chat_id = event.message.recipient.chat_id if event.message else None
-
-    # Попробовать авто-сезон
     user_id = event.callback.user.user_id
-    try:
-        from services.weather_service import detect_season_for_user
-        season, weather_msg = await detect_season_for_user(user_id)
-        if season and season != "unknown":
-            await context.update_data(season=season)
-            await context.set_state(MaxStates.generating)
-            if chat_id:
-                await event.bot.send_message(
-                    chat_id=chat_id,
-                    text=f"🌤 {weather_msg}\n\n🔄 Подбираю образ…",
-                )
-            await _generate_outfit(event.bot, chat_id, user_id, context)
-            return
-    except Exception:
-        pass
-
+    from services.weather_service import detect_season_for_user
+    season, weather_msg = await detect_season_for_user(user_id)
+    await context.update_data(season=season or "all")
+    await context.set_state(MaxStates.generating)
     if chat_id:
-        await event.bot.send_message(
-            chat_id=chat_id,
-            text="Какой сезон?",
-            attachments=[season_keyboard()],
-        )
+        prefix = f"🌤 {weather_msg}\n\n" if weather_msg else ""
+        await event.bot.send_message(chat_id=chat_id, text=f"{prefix}🔄 Подбираю образ…")
+    await _generate_outfit(event.bot, chat_id, user_id, context)
 
 
 # ─── Выбор сезона ──────────────────────────────────────────

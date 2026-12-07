@@ -44,6 +44,28 @@ def occasion_keyboard() -> AttachmentButton:
     ])
 
 
+def place_section_keyboard(prefix: str) -> AttachmentButton:
+    """Разделы для «Куда положить?» и «Не туда». Только inline-кнопки."""
+    from services.wardrobe_sections import PLACE_SECTIONS
+
+    row: list = []
+    rows: list = []
+    for code, label in PLACE_SECTIONS:
+        row.append(CallbackButton(text=label, payload=f"{prefix}:{code}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return _inline_kb(rows)
+
+
+def misplace_keyboard(item_id: int) -> AttachmentButton:
+    return _inline_kb([
+        [CallbackButton(text="Не туда", payload=f"wmove:{item_id}")],
+    ])
+
+
 def season_keyboard() -> AttachmentButton:
     return _inline_kb([
         [CallbackButton(text="❄️ Зима", payload="season:winter")],
