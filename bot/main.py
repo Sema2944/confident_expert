@@ -5,6 +5,8 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import ErrorEvent
 
+from bot.navigation import USER_ERROR_TEXT
+
 from aiogram import F, Router
 from aiogram.filters import StateFilter
 from aiogram.fsm.state import default_state
@@ -75,22 +77,46 @@ def build_dispatcher(storage=None) -> Dispatcher:
 
     dispatcher.include_router(fallback_router)
 
-    @dispatcher.error()
-    async def global_error_handler(event: ErrorEvent, bot: Bot) -> None:
-        logging.exception("Unhandled error: %s", event.exception)
-        try:
-            from services.admin_notify_service import AdminNotifyService
-            from bot.storage import increment_daily_stat
-            await increment_daily_stat("errors_count")
-            error_text = (
-                f"🔴 <b>Ошибка</b>\n"
-                f"{type(event.exception).__name__}: {str(event.exception)[:300]}"
-            )
-            await AdminNotifyService.notify(bot, error_text)
-        except Exception:
-            pass
+    dispatcher.errors.register(global_error_handler)
 
     return dispatcher
+
+
+async def global_error_handler(event: ErrorEvent, bot: Bot) -> None:
+    """Пользователю — короткая фраза. Имя исключения — в лог и коротко админу."""
+    name = type(event.exception).__name__
+    logging.exception("Unhandled error: %s", name)
+    try:
+        from services.admin_notify_service import AdminNotifyService
+        from bot.storage import increment_daily_stat
+        await increment_daily_stat("errors_count")
+        await AdminNotifyService.notify(bot, f"🔴 <b>Ошибка</b>\n{name}")
+    except Exception:
+        logging.exception("Failed to notify admin about %s", name)
+    await _reply_user_error(event)
+
+
+async def _reply_user_error(event: ErrorEvent) -> None:
+    update = event.update
+    try:
+        message = getattr(update, "message", None)
+        if message is not None:
+            await message.answer(USER_ERROR_TEXT)
+            return
+        callback = getattr(update, "callback_query", None)
+        if callback is not None:
+            if callback.message is not None:
+                await callback.message.answer(USER_ERROR_TEXT)
+            try:
+                await callback.answer()
+            except Exception:
+                pass
+            return
+        edited = getattr(update, "edited_message", None)
+        if edited is not None:
+            await edited.answer(USER_ERROR_TEXT)
+    except Exception:
+        logging.exception("Failed to send error notice to user")
 
 
 def _log_router_overview(dispatcher: Dispatcher) -> None:

@@ -170,7 +170,9 @@ class MultiOutfitDisplayTests(unittest.IsolatedAsyncioTestCase):
             outfits_router.outfit_service, "generate_outfits_around_base", new=AsyncMock(return_value=shown)
         ), patch.object(
             outfits_router.outfit_image_service, "render_outfit_image", new=AsyncMock(side_effect=render)
-        ), patch.object(outfits_router, "safe_answer_photo", new=AsyncMock()):
+        ), patch.object(outfits_router, "safe_answer_photo", new=AsyncMock()), patch.object(
+            outfits_router, "increment_outfit_count", new=AsyncMock()
+        ), patch.object(outfits_router, "get_user_capsules", new=AsyncMock(return_value=[])):
             await outfits_router._generate_and_show_multi_outfits(
                 message, state, "work_office", "winter", 1, [], {"id": 1, "category": "top"}, user_id=7,
             )

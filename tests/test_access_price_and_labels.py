@@ -84,9 +84,6 @@ class StartResetTests(unittest.IsolatedAsyncioTestCase):
             "bot.storage.is_first_start",
             new=AsyncMock(return_value=False),
         ), patch(
-            "bot.routers.menu.get_user_location",
-            new=AsyncMock(return_value=("Москва", None, None)),
-        ), patch(
             "bot.routers.menu.get_items",
             new=AsyncMock(return_value=[]),
         ):

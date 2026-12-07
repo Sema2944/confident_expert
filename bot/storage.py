@@ -260,6 +260,10 @@ async def _init_pg() -> None:
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS "
             "mannequin_free_count INTEGER DEFAULT 0"
         )
+        await conn.execute(
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS "
+            "location_confirmed INTEGER DEFAULT 0"
+        )
     logger.info("PostgreSQL schema initialized")
 
 
@@ -390,6 +394,10 @@ async def _init_sqlite() -> None:
 
         if "survey_shown_at" not in user_cols:
             await connection.execute("ALTER TABLE user_profiles ADD COLUMN survey_shown_at DATETIME")
+        if "location_confirmed" not in user_cols:
+            await connection.execute(
+                "ALTER TABLE user_profiles ADD COLUMN location_confirmed INTEGER DEFAULT 0"
+            )
 
         await connection.execute(
             """
@@ -1032,10 +1040,25 @@ async def get_user_location(user_id: int) -> tuple[str, float | None, float | No
 async def set_user_location(user_id: int, city: str, lat: float | None = None, lon: float | None = None) -> None:
     async with _connect() as db:
         await db.execute(
-            f"UPDATE user_profiles SET city = {_ph(1)}, lat = {_ph(2)}, lon = {_ph(3)} WHERE user_id = {_ph(4)}",
+            f"UPDATE user_profiles SET city = {_ph(1)}, lat = {_ph(2)}, lon = {_ph(3)}, "
+            f"location_confirmed = 1 WHERE user_id = {_ph(4)}",
             (city, lat, lon, user_id),
         )
         await db.commit()
+
+
+async def is_location_confirmed(user_id: int) -> bool:
+    """Город уже выбрали или пропустили. Координаты со старых сессий тоже считаются ответом."""
+    async with _connect() as db:
+        row = await db.fetchone(
+            f"SELECT lat, lon, location_confirmed FROM user_profiles WHERE user_id = {_ph(1)}",
+            (user_id,),
+        )
+    if not row:
+        return False
+    if row["lat"] is not None and row["lon"] is not None:
+        return True
+    return bool(row["location_confirmed"])
 
 
 async def record_paywall_hit(user_id: int) -> None:

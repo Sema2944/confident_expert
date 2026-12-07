@@ -24,6 +24,9 @@ async def start_feedback(message: Message, state: FSMContext) -> None:
 
 @router.message(BotStates.feedback_waiting_text, F.text)
 async def save_feedback(message: Message, state: FSMContext) -> None:
+    from bot.routers.menu import leave_navigation_text
+    if await leave_navigation_text(message, state):
+        return
     if not message.text or not message.text.strip():
         await message.answer("Нужен текст. Напишите отзыв одним сообщением.")
         return
@@ -42,9 +45,12 @@ async def save_feedback(message: Message, state: FSMContext) -> None:
 
 @router.callback_query()
 async def unhandled_callback_query(callback: CallbackQuery) -> None:
+    from bot.navigation import MENU_UPDATED_TEXT
     callback_data = callback.data or "<empty>"
     logging.warning("Unhandled callback_query: user_id=%s data=%s", callback.from_user.id, callback_data)
     try:
-        await callback.answer("Эта кнопка пока не подключена. Попробуйте открыть меню ещё раз.", show_alert=False)
+        await callback.answer(MENU_UPDATED_TEXT, show_alert=False)
     except Exception:
         pass
+    if callback.message:
+        await callback.message.answer(MENU_UPDATED_TEXT, reply_markup=menu_keyboard())
