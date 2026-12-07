@@ -142,7 +142,7 @@ async def _log_outfit_event(event_name: str, message: Message, *, user_id: int |
 
 
 def _collect_outfit_file_ids(items_payload: dict[str, list[str]]) -> list[str]:
-    category_order = ["top", "bottom", "dress", "outerwear", "shoes", "accessories"]
+    category_order = ["top", "bottom", "dress", "outerwear", "shoes", "accessories", "headwear"]
     file_ids: list[str] = []
     for category in category_order:
         file_ids.extend(items_payload.get(category, []))
@@ -432,10 +432,10 @@ def _items_from_payload(all_items: list[dict], items_payload: dict) -> list[dict
 
 
 def _payload_from_items(items: list[dict]) -> dict[str, list[str]]:
-    payload = {slot: [] for slot in ("top", "bottom", "dress", "outerwear", "shoes", "accessories")}
+    payload = {slot: [] for slot in ("top", "bottom", "dress", "outerwear", "shoes", "accessories", "headwear")}
     for item in items:
         category = effective_category(item)
-        slot = {"onepiece": "dress", "accessory": "accessories"}.get(category or "", category or "")
+        slot = {"onepiece": "dress", "accessory": "accessories", "headwear": "headwear"}.get(category or "", category or "")
         file_id = item.get("processed_file_id") or item.get("telegram_file_id")
         if slot in payload and isinstance(file_id, str) and file_id:
             payload[slot].append(file_id)

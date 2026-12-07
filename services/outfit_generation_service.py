@@ -821,6 +821,12 @@ class OutfitService:
                 "shoes": [self._preferred_file_id(shoe)] if self._preferred_file_id(shoe) else [],
                 "accessories": [self._preferred_file_id(accessory)] if self._preferred_file_id(accessory) else [],
             }
+            hat = next((item for item in (grouped.get("headwear") or []) if item), None)
+            if hat is not None and all(not item or item.get("id") != hat.get("id") for item in chosen):
+                hat_file = self._preferred_file_id(hat)
+                if hat_file:
+                    payload["headwear"] = [hat_file]
+                    chosen = [*chosen, hat]
             core = outfit_core_fingerprint(payload)
             if not core:
                 core = frozenset(
@@ -848,6 +854,10 @@ class OutfitService:
                 )
                 if brief
             ]
+            if payload.get("headwear"):
+                hat_brief = self._garment_brief(hat, "headwear")
+                if hat_brief:
+                    garments.append(hat_brief)
             result = OutfitResult(
                 description=description,
                 items=payload,
@@ -1048,7 +1058,11 @@ class OutfitService:
         if not base_item or is_shoe_item(base_item):
             return []
         base_category = effective_category(base_item)
-        if not base_category or base_category == "shoes":
+        if base_category == "headwear":
+            base_item = self.pick_base_item(items, season, occasion)
+            base_is_auto = True
+            base_category = effective_category(base_item) if base_item else None
+        if not base_item or not base_category or base_category in {"shoes", "headwear"}:
             return []
         if winter_office(occasion, season) and is_sleeveless(base_item):
             return []
