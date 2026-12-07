@@ -15,7 +15,8 @@ def _buttons(markup) -> list:
 class MannequinButtonTests(unittest.TestCase):
     def test_reaction_keyboard_button_renamed_callback_kept(self) -> None:
         buttons = {b.callback_data: b.text for b in _buttons(outfit_reaction_keyboard())}
-        self.assertEqual(buttons["outfit:visualize"], "👗 Образ на манекене")
+        self.assertEqual(buttons["outfit:visualize"], "На манекене")
+        self.assertNotIn("👗", buttons["outfit:visualize"])
         self.assertFalse(any("Визуализац" in text for text in buttons.values()))
 
     def test_choice_keyboard_mannequin_buttons(self) -> None:

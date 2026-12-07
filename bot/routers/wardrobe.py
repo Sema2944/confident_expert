@@ -75,6 +75,7 @@ _PRICE_ESCAPE_TEXTS = {
     "📥 Добавить вещь",
     "📸 Добавить вещь",
     "⚙️ Ещё",
+    "🗄 Мой гардероб",
     "👗 Мой гардероб",
     "🧺 Мой гардероб",
     "🧺 Гардероб",
@@ -451,7 +452,7 @@ def _wardrobe_page_keyboard(category: str | None, page: int, total: int) -> Inli
     if nav_row:
         rows.append(nav_row)
     rows.append([
-        InlineKeyboardButton(text="👗 К категориям", callback_data="wardrobe:back"),
+        InlineKeyboardButton(text="🗂 К категориям", callback_data="wardrobe:back"),
         InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -489,7 +490,7 @@ def _item_detail_keyboard(item_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔍 Найти похожее", callback_data=f"find_similar:{item_id}"),
         ],
         [
-            InlineKeyboardButton(text="👗 К категориям", callback_data="wardrobe:back"),
+            InlineKeyboardButton(text="🗂 К категориям", callback_data="wardrobe:back"),
             InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu"),
         ],
     ])
@@ -1509,7 +1510,7 @@ async def upload_photo_prompt(message: Message, state: FSMContext) -> None:
     await message.answer("Нужно отправить фото.")
 
 
-@router.message(F.text.in_({"👗 Мой гардероб", "🧺 Мой гардероб", "🧺 Гардероб"}))
+@router.message(F.text.in_({"🗄 Мой гардероб", "👗 Мой гардероб", "🧺 Мой гардероб", "🧺 Гардероб"}))
 async def wardrobe_list(message: Message, state: FSMContext) -> None:
     await state.set_state(BotStates.wardrobe_view)
     await _render_wardrobe_overview(message=message, user_id=message.from_user.id)

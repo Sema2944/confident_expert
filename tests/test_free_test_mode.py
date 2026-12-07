@@ -112,7 +112,7 @@ class MannequinGenerationCountTests(_StorageCase):
 
     def _state(self, **extra) -> AsyncMock:
         state = AsyncMock()
-        payload = {"last_outfit_items_payload": {"top": ["file-1"]}}
+        payload = {"last_outfit_items_payload": {"top": ["file-1"]}, "viewer_gender": "unspecified"}
         payload.update(extra)
         state.get_data = AsyncMock(return_value=payload)
         return state

@@ -51,6 +51,7 @@ class _VisualizeCase(unittest.IsolatedAsyncioTestCase):
         state.get_data = AsyncMock(return_value={
             "last_outfit_items_payload": {"top": ["file-1"], "bottom": ["file-2"]},
             "last_image_prompt": "striped sweater, grey trousers",
+            "viewer_gender": "unspecified",
         })
         return state
 
@@ -88,7 +89,8 @@ class MannequinFallbackTests(_VisualizeCase):
         callback, stylize, logs = await self._visualize(description="", collage=b"collage")
         caption = callback.message.answer_photo.await_args.kwargs["caption"]
         self.assertIn("не получился", caption)
-        self.assertIn("Можно нажать «👗 Образ на манекене» ещё раз.", caption)
+        self.assertIn("Можно нажать «На манекене» ещё раз.", caption)
+        self.assertNotIn("👗", caption)
         self.assertNotIn("Визуализац", caption)
         self.assertNotIn("временно недоступна", caption)
         stylize.assert_not_awaited()
@@ -113,7 +115,8 @@ class MannequinFallbackTests(_VisualizeCase):
             description="striped sweater", collage=None, mannequin=b"png"
         )
         caption = callback.message.answer_photo.await_args.kwargs["caption"]
-        self.assertTrue(caption.startswith("👗 Твой образ на манекене"))
+        self.assertTrue(caption.startswith("Твой образ на манекене"))
+        self.assertNotIn("👗", caption)
         self.assertNotIn("фронт и профиль", caption)
 
 

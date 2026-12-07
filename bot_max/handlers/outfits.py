@@ -12,7 +12,7 @@ from bot.storage import get_items, log_outfit_feedback, save_outfit_to_history
 from bot_max.send_image import send_image_message
 from bot_max.keyboards import (
     menu_keyboard, occasion_keyboard,
-    outfit_reaction_keyboard, back_to_menu_keyboard,
+    outfit_reaction_keyboard, back_to_menu_keyboard, gender_keyboard,
 )
 from bot_max.states import MaxStates
 from config.settings import settings
@@ -85,6 +85,8 @@ async def cb_occasion(event: MessageCallback, context: MemoryContext):
     await context.update_data(occasion=occasion)
     chat_id = event.message.recipient.chat_id if event.message else None
     user_id = event.callback.user.user_id
+    if await _ask_gender(event.bot, chat_id, context, "generate"):
+        return
     from services.weather_service import detect_season_for_user
     season, weather_msg = await detect_season_for_user(user_id)
     await context.update_data(season=season or "all")
@@ -106,6 +108,8 @@ async def cb_season(event: MessageCallback, context: MemoryContext):
 
     user_id = event.callback.user.user_id
     chat_id = event.message.recipient.chat_id if event.message else None
+    if await _ask_gender(event.bot, chat_id, context, "generate"):
+        return
 
     if chat_id:
         await event.bot.send_message(chat_id=chat_id, text="🔄 Подбираю образ…")
@@ -115,10 +119,29 @@ async def cb_season(event: MessageCallback, context: MemoryContext):
 
 # ─── Генерация образа ──────────────────────────────────────
 
+def _fit_gender(gender: str | None) -> str | None:
+    return gender if gender in {"male", "female"} else None
+
+
+async def _ask_gender(bot, chat_id, context: MemoryContext, kind: str) -> bool:
+    data = await context.get_data()
+    if data.get("viewer_gender") in {"male", "female", "unspecified"}:
+        return False
+    await context.update_data(pending_gender_kind=kind)
+    if chat_id:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Перед подбором скажи, какой силуэт тебе ближе.",
+            attachments=[gender_keyboard()],
+        )
+    return True
+
+
 async def _generate_outfit(bot, chat_id, user_id, context: MemoryContext):
     data = await context.get_data()
     occasion = data.get("occasion", "casual")
     season = data.get("season", "all")
+    fit = _fit_gender(data.get("viewer_gender"))
 
     items = await get_items(user_id)
     if not items:
@@ -129,6 +152,7 @@ async def _generate_outfit(bot, chat_id, user_id, context: MemoryContext):
     try:
         outfits = await outfit_service.generate_outfits(
             items=items, occasion=occasion, season=season, count=1, user_id=user_id,
+            viewer_gender=fit,
         )
     except Exception:
         logger.exception("Outfit generation failed")
@@ -218,6 +242,8 @@ async def cb_reroll(event: MessageCallback, context: MemoryContext):
     user_id = event.callback.user.user_id
     data = await context.get_data()
     chat_id = event.message.recipient.chat_id if event.message else None
+    if await _ask_gender(event.bot, chat_id, context, "reroll"):
+        return
     allowed, reason = await can_generate_outfit(user_id)
     if not allowed:
         if chat_id:
@@ -230,6 +256,30 @@ async def cb_reroll(event: MessageCallback, context: MemoryContext):
     if chat_id:
         await event.bot.send_message(chat_id=chat_id, text="🔄 Подбираю другой вариант…")
     await _generate_outfit(event.bot, chat_id, user_id, context)
+
+
+@router.message_callback(F.callback.payload.startswith("gender:"))
+async def cb_gender(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    choice = event.callback.payload.split(":", 1)[1]
+    if choice not in {"male", "female", "unspecified"}:
+        return
+    data = await context.get_data()
+    kind = data.get("pending_gender_kind")
+    await context.update_data(viewer_gender=choice, pending_gender_kind=None)
+    chat_id = event.message.recipient.chat_id if event.message else None
+    user_id = event.callback.user.user_id
+    if kind in {"generate", "reroll"} and data.get("occasion"):
+        if kind == "reroll":
+            allowed, reason = await can_generate_outfit(user_id)
+            if not allowed:
+                if chat_id:
+                    await event.bot.send_message(chat_id=chat_id, text=reason, attachments=[menu_keyboard()])
+                return
+        await _generate_outfit(event.bot, chat_id, user_id, context)
+        return
+    if chat_id:
+        await event.bot.send_message(chat_id=chat_id, text="Запомнила. Можешь собирать образ.", attachments=[menu_keyboard()])
 
 
 @router.message_callback(F.callback.payload == "outfit:gaps")

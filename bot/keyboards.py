@@ -1,5 +1,6 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
+from bot.navigation import WARDROBE_MENU_TEXT
 from config.categories import (
     CATEGORY_LABELS_RU, SUBCATEGORIES,
     COLORS_RU, SEASONS_RU, FORMALITY_RU,
@@ -10,7 +11,7 @@ def menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="✨ Собрать образ"), KeyboardButton(text="📸 Добавить вещь")],
-            [KeyboardButton(text="👗 Мой гардероб"), KeyboardButton(text="💊 Капсулы")],
+            [KeyboardButton(text=WARDROBE_MENU_TEXT), KeyboardButton(text="💊 Капсулы")],
             [KeyboardButton(text="🔥 Тренды"), KeyboardButton(text="💎 Подписка")],
         ],
         resize_keyboard=True,
@@ -57,6 +58,17 @@ def wardrobe_view_keyboard() -> ReplyKeyboardMarkup:
     return menu_keyboard()
 
 
+def gender_keyboard() -> InlineKeyboardMarkup:
+    """Пол спрашиваем один раз в диалоге, без записи в профиль."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Мужской", callback_data="gender:male"),
+            InlineKeyboardButton(text="Женский", callback_data="gender:female"),
+        ],
+        [InlineKeyboardButton(text="Не указывать", callback_data="gender:unspecified")],
+    ])
+
+
 def mannequin_review_keyboard(*, can_improve: bool) -> InlineKeyboardMarkup:
     rows = []
     if can_improve:
@@ -75,7 +87,7 @@ def outfit_reaction_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🧠 Почему так?", callback_data="outfit:why"),
-                InlineKeyboardButton(text="👗 Образ на манекене", callback_data="outfit:visualize"),
+                InlineKeyboardButton(text="На манекене", callback_data="outfit:visualize"),
             ],
         ]
     )
@@ -150,7 +162,7 @@ def after_upload_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="✨ Собрать образ", callback_data="action:outfit"),
         ],
         [
-            InlineKeyboardButton(text="👗 Мой гардероб", callback_data="action:wardrobe"),
+            InlineKeyboardButton(text=WARDROBE_MENU_TEXT, callback_data="action:wardrobe"),
         ],
     ])
 
@@ -160,7 +172,7 @@ def after_like_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="🔄 Ещё на этот повод", callback_data="action:reroll_same"),
-            InlineKeyboardButton(text="👗 Другой повод", callback_data="action:outfit"),
+            InlineKeyboardButton(text="✨ Другой повод", callback_data="action:outfit"),
         ],
         [
             InlineKeyboardButton(text="📸 Добавить вещь", callback_data="action:upload"),
@@ -176,7 +188,7 @@ def after_why_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔄 Другой вариант", callback_data="outfit:reroll"),
         ],
         [
-            InlineKeyboardButton(text="👗 Другой повод", callback_data="action:outfit"),
+            InlineKeyboardButton(text="✨ Другой повод", callback_data="action:outfit"),
         ],
     ])
 

@@ -10,8 +10,8 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 from bot.keyboards import (
     after_like_keyboard, after_why_keyboard,
     capsule_optional_keyboard, capsule_select_keyboard,
-    mannequin_review_keyboard, menu_keyboard, occasion_keyboard, outfit_choice_keyboard,
-    outfit_reaction_keyboard,
+    gender_keyboard, mannequin_review_keyboard, menu_keyboard, occasion_keyboard,
+    outfit_choice_keyboard, outfit_reaction_keyboard,
 )
 from bot.routers.payment import club_paywall
 from bot.storage import (
@@ -229,6 +229,12 @@ async def _generate_and_show_outfit(
 ) -> None:
     # Trial gating. user_id обязателен, если message — это callback.message (его автор — бот).
     user_id = _actor_id(message, user_id)
+    if await pause_for_gender(
+        message,
+        state,
+        {"kind": "single", "occasion": occasion_code, "season": season, "count": count, "user_id": user_id},
+    ):
+        return
     username = message.from_user.username if message.from_user and message.from_user.id == user_id else None
     await get_or_create_user(user_id, username)
     allowed, reason = await can_generate_outfit(user_id)
@@ -275,6 +281,7 @@ async def _generate_and_show_outfit(
         season=season,
         count=count,
         user_id=user_id,
+        viewer_gender=_fit_gender(await _viewer_gender(state)),
     )
 
     if not outfits:
@@ -567,6 +574,9 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         if not callback.message:
             return
 
+        if await pause_for_gender(callback.message, state, {"kind": "reroll"}):
+            return
+
         allowed, reason = await can_generate_outfit(callback.from_user.id)
         if not allowed:
             await record_paywall_hit(callback.from_user.id)
@@ -608,6 +618,7 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     count=1,
                     user_id=callback.from_user.id,
                     exclude_file_ids=prev_file_ids,
+                    viewer_gender=_fit_gender(await _viewer_gender(state)),
                 )
             except Exception:
                 logging.exception("Reroll generation failed")
@@ -776,10 +787,14 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             await record_paywall_hit(callback.from_user.id)
             text, keyboard = await club_paywall(callback.from_user.id)
             await callback.message.answer(
-                "👗 Образ на манекене входит в клуб.\n\n" + text,
+                "Образ на манекене входит в клуб.\n\n" + text,
                 reply_markup=keyboard,
             )
             return
+
+        if await pause_for_gender(callback.message, state, {"kind": "visualize"}):
+            return
+        data = await state.get_data()
 
         if await _stop_weak_mannequin(callback, state, data, items_payload):
             return
@@ -807,6 +822,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             description,
             is_premium=is_premium,
             references=brief.references,
+            gender=_fit_gender(data.get("viewer_gender") if isinstance(data, dict) else None),
         )
         if not mannequin_image:
             # Fallback 1: коллаж из реальных фото
@@ -828,7 +844,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     photo=BufferedInputFile(collage, filename="outfit_collage.png"),
                     caption=(
                         "Образ на манекене сейчас не получился. "
-                        "Вот коллаж из ваших вещей. Можно нажать «👗 Образ на манекене» ещё раз."
+                        "Вот коллаж из твоих вещей. Можно нажать «На манекене» ещё раз."
                     ),
                 )
                 await _log_outfit_event(
@@ -860,7 +876,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             remaining_note = f"\n\nОсталось {left} бесплатных манекенов"
         await safe_answer_photo(callback.message,
             photo=BufferedInputFile(mannequin_image, filename="mannequin_outfit.png"),
-            caption=f"👗 Твой образ на манекене{quality_note}{remaining_note}",
+            caption=f"Твой образ на манекене{quality_note}{remaining_note}",
         )
         await _log_outfit_event(
             "outfit_visualize", callback.message, user_id=callback.from_user.id, premium=is_premium
@@ -968,6 +984,34 @@ async def request_outfit(message: Message, state: FSMContext) -> None:
     await message.answer("Выбери повод:", reply_markup=occasion_keyboard())
 
 
+_VIEWER_GENDERS = {"male", "female", "unspecified"}
+
+
+async def _viewer_gender(state: FSMContext) -> str | None:
+    data = await state.get_data()
+    if not isinstance(data, dict):
+        return None
+    gender = data.get("viewer_gender")
+    return gender if gender in _VIEWER_GENDERS else None
+
+
+def _fit_gender(gender: str | None) -> str | None:
+    """Для подбора «не указывать» не значит «как для женщины»."""
+    return gender if gender in {"male", "female"} else None
+
+
+async def pause_for_gender(message: Message, state: FSMContext, pending: dict) -> bool:
+    """True — вопрос о силуэте уже на экране, подбор и манекен ещё не начаты."""
+    if await _viewer_gender(state):
+        return False
+    await state.update_data(pending_gender_action=pending)
+    await message.answer(
+        "Перед подбором скажи, какой силуэт тебе ближе.",
+        reply_markup=gender_keyboard(),
+    )
+    return True
+
+
 async def pause_for_city(message: Message, state: FSMContext, user_id: int, pending: dict) -> bool:
     """True — вопрос о городе уже на экране, подбор ещё не начат."""
     await get_or_create_user(user_id)
@@ -1060,9 +1104,10 @@ async def _generate_from_occasion(message: Message, state: FSMContext, occasion:
             alternative = [item for item in items if item.get("id") != exclude_id]
             if alternative:
                 pool = alternative
-        base_item = outfit_service.pick_base_item(pool, season, occasion=occasion)
+        fit = _fit_gender(await _viewer_gender(state))
+        base_item = outfit_service.pick_base_item(pool, season, occasion=occasion, viewer_gender=fit)
         if base_item is None and pool is not items:
-            base_item = outfit_service.pick_base_item(items, season, occasion=occasion)
+            base_item = outfit_service.pick_base_item(items, season, occasion=occasion, viewer_gender=fit)
         if base_item is None:
             lines = [WINTER_OFFICE_FEW_WARM] if winter_office(occasion, season) else []
             await message.answer(
@@ -1106,6 +1151,12 @@ async def start_occasion(
         {"kind": "occasion", "occasion": occasion},
     ):
         return
+    if await pause_for_gender(
+        message,
+        state,
+        {"kind": "occasion", "occasion": occasion, "user_id": user_id, "locked": locked},
+    ):
+        return
     if locked:
         await _generate_from_occasion(message, state, occasion, user_id)
         return
@@ -1117,6 +1168,48 @@ async def start_occasion(
         await _generate_from_occasion(message, state, occasion, user_id)
     finally:
         _MULTI_BUSY.discard(user_id)
+
+
+@router.callback_query(F.data.regexp(r"^gender:(male|female|unspecified)$"))
+async def gender_chosen(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    choice = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    pending = dict(data.get("pending_gender_action") or {}) if isinstance(data, dict) else {}
+    await state.update_data(viewer_gender=choice, pending_gender_action=None)
+    kind = pending.get("kind")
+    user_id = int(pending.get("user_id") or callback.from_user.id)
+    if kind == "occasion":
+        await start_occasion(
+            callback.message,
+            state,
+            pending.get("occasion") or "casual",
+            user_id=user_id,
+            locked=bool(pending.get("locked")),
+        )
+        return
+    if kind == "visualize":
+        await visualize_outfit(callback, state)
+        return
+    if kind == "reroll":
+        await reroll_outfit(callback, state)
+        return
+    if kind == "single":
+        await _generate_and_show_outfit(
+            callback.message,
+            state,
+            pending.get("occasion") or "casual",
+            season=pending.get("season") or "all",
+            count=int(pending.get("count") or 1),
+            user_id=user_id,
+        )
+        return
+    await callback.message.answer("Запомнила. Можешь собирать образ.", reply_markup=menu_keyboard())
 
 
 @router.callback_query(F.data.startswith("occ:"))
@@ -1215,6 +1308,7 @@ async def _generate_and_show_multi_outfits(
         count=3,
         user_id=user_id,
         base_is_auto=base_is_auto,
+        viewer_gender=_fit_gender(await _viewer_gender(state)),
     )
 
     if not outfits:
@@ -1407,7 +1501,12 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
     else:
         filtered_items = items
 
-    base_item = outfit_service.pick_base_item(filtered_items, season, occasion=occasion)
+    base_item = outfit_service.pick_base_item(
+        filtered_items,
+        season,
+        occasion=occasion,
+        viewer_gender=_fit_gender(await _viewer_gender(state)),
+    )
     if not base_item:
         await callback.message.answer("Не удалось выбрать базовую вещь.", reply_markup=menu_keyboard())
         return

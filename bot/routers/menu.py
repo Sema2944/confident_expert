@@ -6,8 +6,10 @@ from aiogram.types import CallbackQuery, Message
 from bot.keyboards import city_skip_keyboard, location_request_keyboard, menu_keyboard
 from bot.navigation import (
     ALWAYS_LEGACY_TEXTS,
+    LEGACY_WARDROBE_TEXTS,
     MAIN_MENU_TEXTS,
     STALE_REPLY_TEXTS,
+    WARDROBE_MENU_TEXT,
     is_always_legacy_text,
     is_main_menu_text,
     is_stale_reply_text,
@@ -43,7 +45,11 @@ async def clear_scenario_state(state: FSMContext) -> None:
 
 
 async def show_fresh_menu(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    gender = data.get("viewer_gender") if isinstance(data, dict) else None
     await state.clear()
+    if gender in {"male", "female", "unspecified"}:
+        await state.update_data(viewer_gender=gender)
     await state.set_state(BotStates.menu)
     await message.answer("Главное меню:", reply_markup=menu_keyboard())
 
@@ -61,7 +67,7 @@ async def run_main_menu_action(message: Message, state: FSMContext) -> None:
         from bot.routers.wardrobe import upload_start
         await upload_start(message, state)
         return
-    if text == "👗 Мой гардероб":
+    if text == WARDROBE_MENU_TEXT or text in LEGACY_WARDROBE_TEXTS:
         from bot.routers.wardrobe import wardrobe_list
         await wardrobe_list(message, state)
         return

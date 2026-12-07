@@ -22,6 +22,7 @@ def _state():
         "last_outfit_items_payload": {"top": ["old"]},
         "last_occasion_code": "walk",
         "last_season": "summer",
+        "viewer_gender": "unspecified",
     })
     return state
 
@@ -77,7 +78,12 @@ class MaxRerollLimitTests(unittest.IsolatedAsyncioTestCase):
         event.message.recipient.chat_id = 9
         event.answer = AsyncMock()
         context = AsyncMock()
-        context.get_data = AsyncMock(return_value={"last_occasion": "walk", "last_season": "summer", "last_outfit_items": {}})
+        context.get_data = AsyncMock(return_value={
+            "last_occasion": "walk",
+            "last_season": "summer",
+            "last_outfit_items": {},
+            "viewer_gender": "unspecified",
+        })
         generate = AsyncMock()
         with patch("bot_max.handlers.outfits.can_generate_outfit", new=AsyncMock(return_value=(False, "Лимит образов"))), patch(
             "bot_max.handlers.outfits._generate_outfit", new=generate,
@@ -96,6 +102,7 @@ class MaxRerollLimitTests(unittest.IsolatedAsyncioTestCase):
             "last_occasion": "walk",
             "last_season": "summer",
             "last_outfit_items": {"top": ["a"]},
+            "viewer_gender": "unspecified",
         })
         generate = AsyncMock()
         with patch("bot_max.handlers.outfits.can_generate_outfit", new=AsyncMock(return_value=(True, ""))), patch(

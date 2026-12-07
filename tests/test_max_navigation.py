@@ -30,6 +30,7 @@ class MaxNavigationTests(unittest.IsolatedAsyncioTestCase):
         event.callback.user.user_id = 5
         event.message.recipient.chat_id = 9
         context = _Context()
+        context.data["viewer_gender"] = "unspecified"
         generate = AsyncMock()
         with patch(
             "services.weather_service.detect_season_for_user",

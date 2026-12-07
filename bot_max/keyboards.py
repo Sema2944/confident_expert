@@ -1,6 +1,8 @@
 """Клавиатуры MAX-бота (inline-кнопки через AttachmentButton)."""
 
 from maxapi.types import CallbackButton, LinkButton
+
+from bot.navigation import WARDROBE_MENU_TEXT
 from maxapi.types.attachments.attachment import ButtonsPayload
 from maxapi.types.attachments.buttons.attachment_button import AttachmentButton
 
@@ -17,7 +19,7 @@ def menu_keyboard() -> AttachmentButton:
     return _inline_kb([
         [CallbackButton(text="✨ Собрать образ", payload="action:outfit")],
         [
-            CallbackButton(text="👗 Мой гардероб", payload="action:wardrobe"),
+            CallbackButton(text=WARDROBE_MENU_TEXT, payload="action:wardrobe"),
             CallbackButton(text="📸 Добавить вещь", payload="action:upload"),
         ],
         [
@@ -87,6 +89,16 @@ def outfit_reaction_keyboard() -> AttachmentButton:
         [
             CallbackButton(text="🏠 Меню", payload="action:menu"),
         ],
+    ])
+
+
+def gender_keyboard() -> AttachmentButton:
+    return _inline_kb([
+        [
+            CallbackButton(text="Мужской", payload="gender:male"),
+            CallbackButton(text="Женский", payload="gender:female"),
+        ],
+        [CallbackButton(text="Не указывать", payload="gender:unspecified")],
     ])
 
 
