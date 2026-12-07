@@ -2,7 +2,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardBu
 
 from config.categories import (
     CATEGORY_LABELS_RU, SUBCATEGORIES,
-    COLORS_RU, SEASONS_RU, FORMALITY_RU,
+    COLORS_RU, SEASONS_RU, FORMALITY_RU, normalize_category,
 )
 
 
@@ -96,7 +96,7 @@ def outfit_reaction_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🧠 Почему так?", callback_data="outfit:why"),
-                InlineKeyboardButton(text="✨ Визуализация", callback_data="outfit:visualize"),
+                InlineKeyboardButton(text="👗 Образ на манекене", callback_data="outfit:visualize"),
             ],
         ]
     )
@@ -351,18 +351,13 @@ _BASE_CAT_EMOJI = {
 
 def base_item_select_keyboard(items: list[dict], occasion: str) -> InlineKeyboardMarkup:
     """Select base item for multi-outfit generation."""
-    from bot.utils.translate import format_item_with_color
+    from bot.utils.translate import item_label
 
     rows: list[list[InlineKeyboardButton]] = []
     for item in items[:8]:
-        cat = item.get("category", "")
+        cat = normalize_category(str(item.get("category") or "")) or ""
         emoji = _BASE_CAT_EMOJI.get(cat, "📦")
-        label_text = format_item_with_color(
-            item.get("display_name") or item.get("type"),
-            item.get("primary_color") or "",
-            item.get("type"),
-        )
-        label = f"{emoji} {label_text}".strip()[:40]
+        label = f"{emoji} {item_label(item) or 'Вещь'}"[:40]
         rows.append([InlineKeyboardButton(
             text=label,
             callback_data=f"base:item:{item['id']}:{occasion}",
@@ -376,12 +371,12 @@ def base_item_select_keyboard(items: list[dict], occasion: str) -> InlineKeyboar
 
 
 def outfit_choice_keyboard(count: int) -> InlineKeyboardMarkup:
-    """Цифры, визуализация каждого образа, купить, другая база, меню."""
+    """Цифры, образ на манекене для каждого, купить, другая база, меню."""
     num_row = []
     viz_row = []
     for i in range(1, count + 1):
         num_row.append(InlineKeyboardButton(text=f"{i}\u20e3", callback_data=f"outfit:pick:{i}"))
-        viz_row.append(InlineKeyboardButton(text=f"✨{i}", callback_data=f"outfit:visualize:{i}"))
+        viz_row.append(InlineKeyboardButton(text=f"👗 {i}", callback_data=f"outfit:visualize:{i}"))
     rows = [num_row]
     if viz_row:
         rows.append(viz_row)

@@ -307,12 +307,19 @@ def color_already_in_name(color: str, name: str) -> bool:
     return len(stem) >= 4 and stem in name_l
 
 
+# Служебные значения после неудачного распознавания. Пользователь их видеть не должен.
+_PLACEHOLDER_VALUES = {"unknown", "none", "null", "-", "n/a"}
+
+
+def _clean_label(value: str | None) -> str:
+    cleaned = (value or "").strip()
+    return "" if cleaned.lower() in _PLACEHOLDER_VALUES else cleaned
+
+
 def format_colored_item_name(color: str | None, item_type_or_name: str | None) -> str:
     """Цвет и тип по-русски, согласованные, с заглавной только у первого слова."""
-    raw = (item_type_or_name or "").strip()
-    explicit = translate_color(color).strip().lower() if color else ""
-    if explicit == "unknown":
-        explicit = ""
+    raw = _clean_label(item_type_or_name)
+    explicit = _clean_label(translate_color(_clean_label(color)).strip().lower())
 
     if raw and is_ascii_name(raw):
         phrase = _translate_english_phrase(raw)
@@ -345,8 +352,20 @@ def format_colored_item_name(color: str | None, item_type_or_name: str | None) -
 
 def format_item_with_color(name: str | None, color: str | None, item_type: str | None = None) -> str:
     """Название вещи без повторного цвета: «light gray» + «Светло-серые брюки» → «Светло-серые брюки»."""
-    raw_name = (name or item_type or "вещь").strip()
+    raw_name = _clean_label(name) or _clean_label(item_type) or "вещь"
     return format_colored_item_name(color, raw_name) or raw_name
+
+
+def item_label(item: dict) -> str:
+    """Русская подпись вещи для выдачи: название, иначе категория. Пусто — подписи нет."""
+    from config.categories import CATEGORY_NAME_RU, normalize_category
+
+    name = _clean_label(item.get("display_name")) or _clean_label(item.get("type"))
+    if name:
+        label = format_colored_item_name(item.get("primary_color"), name)
+        if label:
+            return label
+    return CATEGORY_NAME_RU.get(normalize_category(str(item.get("category") or "")) or "", "")
 
 
 def is_ascii_name(text: str) -> bool:
