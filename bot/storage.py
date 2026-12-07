@@ -250,6 +250,10 @@ CREATE TABLE IF NOT EXISTS capsule_items (
 );
 """
 
+# Пол в профиле. NULL у старых строк — ещё не спрашивали. Без DEFAULT и без UPDATE.
+_ADD_GENDER_COLUMN_SQL = "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS gender TEXT"
+_PROFILE_GENDERS = frozenset({"male", "female", "unspecified"})
+
 
 async def _init_pg() -> None:
     """Create all tables in PostgreSQL."""
@@ -264,6 +268,7 @@ async def _init_pg() -> None:
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS "
             "location_confirmed INTEGER DEFAULT 0"
         )
+        await conn.execute(_ADD_GENDER_COLUMN_SQL)
     logger.info("PostgreSQL schema initialized")
 
 
@@ -398,6 +403,9 @@ async def _init_sqlite() -> None:
             await connection.execute(
                 "ALTER TABLE user_profiles ADD COLUMN location_confirmed INTEGER DEFAULT 0"
             )
+        # SQLite 3.45 не понимает ADD COLUMN IF NOT EXISTS. Та же проверка, что у location_confirmed.
+        if "gender" not in user_cols:
+            await connection.execute("ALTER TABLE user_profiles ADD COLUMN gender TEXT")
 
         await connection.execute(
             """
@@ -1086,6 +1094,36 @@ async def is_location_confirmed(user_id: int) -> bool:
     if row["lat"] is not None and row["lon"] is not None:
         return True
     return bool(row["location_confirmed"])
+
+
+async def get_user_gender(user_id: int) -> str | None:
+    """Пол из профиля. None значит, что ещё не спрашивали."""
+    async with _connect() as db:
+        row = await db.fetchone(
+            f"SELECT gender FROM user_profiles WHERE user_id = {_ph(1)}",
+            (user_id,),
+        )
+    if not row:
+        return None
+    value = str(row["gender"] or "").strip().lower()
+    return value if value in _PROFILE_GENDERS else None
+
+
+async def set_user_gender(user_id: int, gender: str) -> bool:
+    """Записать male, female или unspecified. Другие значения не пишем."""
+    choice = str(gender or "").strip().lower()
+    if choice not in _PROFILE_GENDERS:
+        return False
+    from services.subscription_service import get_or_create_user
+
+    await get_or_create_user(user_id)
+    async with _connect() as db:
+        await db.execute(
+            f"UPDATE user_profiles SET gender = {_ph(1)} WHERE user_id = {_ph(2)}",
+            (choice, user_id),
+        )
+        await db.commit()
+    return True
 
 
 async def record_paywall_hit(user_id: int) -> None:

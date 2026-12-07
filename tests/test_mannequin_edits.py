@@ -203,6 +203,26 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("COLOR LOCK", prompt)
         self.assertNotIn("hex", prompt.lower())
 
+    def test_prompt_is_one_figure_not_a_pair(self) -> None:
+        from services.outfit_visualization_service import _build_edit_prompt
+
+        texts = (
+            _MANNEQUIN_FRAME,
+            _build_mannequin_prompt("teal turtleneck"),
+            _build_edit_prompt("teal turtleneck", ["top", "bottom"]),
+        )
+        for text in texts:
+            lowered = text.lower()
+            self.assertIn("one mannequin", lowered)
+            self.assertIn("one figure", lowered)
+            self.assertIn("not two", lowered)
+            self.assertIn("not a pair", lowered)
+            self.assertNotIn("two mannequins", lowered)
+            self.assertNotIn("two identical", lowered)
+        front = _build_mannequin_prompt("coat").lower()
+        self.assertIn("front view", front)
+        self.assertNotIn("side by side", front)
+
 
 class ReferencePreparationTests(unittest.TestCase):
     def test_small_frame_is_upscaled_to_256_keeping_ratio(self) -> None:

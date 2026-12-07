@@ -295,7 +295,12 @@ def json_dumps(payload: dict) -> str:
 
 class MannequinGateTests(unittest.IsolatedAsyncioTestCase):
     def _state(self, payload: dict, **extra) -> AsyncMock:
-        holder = {"last_outfit_items_payload": payload, "last_occasion_code": "casual", "last_season": "all"}
+        holder = {
+            "last_outfit_items_payload": payload,
+            "last_occasion_code": "casual",
+            "last_season": "all",
+            "viewer_gender": "unspecified",
+        }
         holder.update(extra)
         state = AsyncMock()
 

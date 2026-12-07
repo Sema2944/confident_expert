@@ -178,8 +178,8 @@ class MultiOutfitDisplayTests(unittest.IsolatedAsyncioTestCase):
             )
         for index, outfit in enumerate(shown, start=1):
             title = order.index(("text", f"Образ {index}/2:"))
-            self.assertEqual(order[title + 1], ("collage", outfit.items))
-            self.assertEqual(order[title + 2], ("text", outfit.description))
+            self.assertLess(order.index(("collage", outfit.items)), title)
+            self.assertEqual(order[title + 1], ("text", outfit.description))
         saved = state.update_data.await_args_list[0].kwargs["multi_outfits"]
         self.assertEqual([row["items_payload"] for row in saved], [outfit.items for outfit in shown])
 

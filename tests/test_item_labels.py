@@ -132,7 +132,8 @@ class VisualizeChoiceTests(unittest.TestCase):
         self.assertIn("outfit:visualize:2", callbacks)
         self.assertIn("outfit:visualize:3", callbacks)
         self.assertIn("outfit:pick:1", callbacks)
-        self.assertIn("outfit:buy", callbacks)
+        self.assertIn("outfit:gaps:1", callbacks)
+        self.assertNotIn("outfit:buy", callbacks)
         self.assertIn("outfit:change_base", callbacks)
 
     def test_visualize_payload_comes_from_multi_outfits(self) -> None:

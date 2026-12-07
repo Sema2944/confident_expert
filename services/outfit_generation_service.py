@@ -6,11 +6,13 @@ from pathlib import Path
 from config.categories import category_from_item_type, normalize_category
 from config.settings import settings
 from services.ai_http import ai_async_client
+from services.gender_fit import filter_for_viewer, item_fits_viewer
 from services.outfit_text_check import (
     WINTER_LAYER_NOTE,
     is_cold_weak_piece,
     is_sleeveless,
     is_unrecognized,
+    caption_without_blame,
     neutral_outfit_text,
     text_matches_items,
     uses_formal_address,
@@ -779,8 +781,19 @@ class OutfitService:
         exclude_file_ids: set[str] | None = None,
         limit: int = 6,
         base_is_auto: bool = False,
+        viewer_gender: str | None = None,
     ) -> list[tuple]:
         """Перебор сочетаний вокруг базы. Hard reject отбрасывается. Сезон входит в score_outfit."""
+        items = filter_for_viewer(items, viewer_gender)
+        if (
+            viewer_gender in ("male", "female")
+            and base_item is not None
+            and not item_fits_viewer(base_item, viewer_gender)
+        ):
+            if base_is_auto:
+                base_item = None
+            else:
+                return []
         filtered = _filter_items_for_context(items, occasion, season)
         if base_item is not None and base_item not in filtered and not base_is_auto:
             filtered.append(base_item)
@@ -841,7 +854,7 @@ class OutfitService:
                 continue
             why = explain_score(scored)
             low = float(scored.score) < show_threshold()
-            description = f"Сочетание слабее обычного.\n{why}" if low else why
+            description = neutral_outfit_text(chosen, why)
             garments = [
                 brief
                 for brief in (
@@ -1002,9 +1015,7 @@ class OutfitService:
                 tip = ""
             if tip:
                 text = f"{text}\n\n{tip}".strip()
-            if outfit.low_score:
-                text = f"Сочетание слабее обычного.\n{text}"
-            outfit.description = text
+            outfit.description = caption_without_blame(outfit.pieces, text, outfit.issues)
             outfit.why = why
             outfit.styling_tip = tip
             selected.append(outfit)
@@ -1052,14 +1063,16 @@ class OutfitService:
         count: int = 3,
         user_id: int | None = None,
         base_is_auto: bool = False,
+        viewer_gender: str | None = None,
     ) -> list[OutfitResult]:
         """Образы вокруг базовой вещи. Автоматическая база не повторяется во всех трёх."""
+        items = filter_for_viewer(items, viewer_gender)
         base_item = next((item for item in items if item.get("id") == base_item_id), None)
         if not base_item or is_shoe_item(base_item):
             return []
         base_category = effective_category(base_item)
         if base_category == "headwear":
-            base_item = self.pick_base_item(items, season, occasion)
+            base_item = self.pick_base_item(items, season, occasion, viewer_gender=viewer_gender)
             base_is_auto = True
             base_category = effective_category(base_item) if base_item else None
         if not base_item or not base_category or base_category in {"shoes", "headwear"}:
@@ -1076,14 +1089,21 @@ class OutfitService:
             recently_used=recent,
             limit=max(count, llm_top_k()),
             base_is_auto=base_is_auto,
+            viewer_gender=viewer_gender,
         )
         pool = [row[1] for row in ranked]
         return await self._finalize_outfits(pool, occasion, season, count)
 
     @staticmethod
-    def pick_base_item(items: list[dict], season: str = "all", occasion: str | None = None) -> dict | None:
+    def pick_base_item(
+        items: list[dict],
+        season: str = "all",
+        occasion: str | None = None,
+        viewer_gender: str | None = None,
+    ) -> dict | None:
         """База, вокруг которой получается лучший образ. Обувь базой не бывает."""
         priority = {"onepiece": 4, "bottom": 3, "top": 2, "outerwear": 1}
+        items = filter_for_viewer(items, viewer_gender)
         service = OutfitService()
         best_item = None
         best_key: tuple[float, int] | None = None
@@ -1108,7 +1128,7 @@ class OutfitService:
             if category == "outerwear" and season != "winter":
                 continue
             ranked = service._ranked_outfit_candidates(
-                items, context, season, base_item=item, limit=1,
+                items, context, season, base_item=item, limit=1, viewer_gender=viewer_gender,
             )
             if not ranked or ranked[0][0].score is None:
                 continue
@@ -1126,7 +1146,11 @@ class OutfitService:
         count: int,
         user_id: int | None = None,
         exclude_file_ids: set[str] | None = None,
+        viewer_gender: str | None = None,
     ) -> list[OutfitResult]:
+        items = filter_for_viewer(items, viewer_gender)
+        if not items:
+            return []
         liked, recent = await self._feedback_sets(user_id)
         ranked = self._ranked_outfit_candidates(
             items,
@@ -1136,6 +1160,7 @@ class OutfitService:
             recently_used=recent,
             exclude_file_ids=exclude_file_ids,
             limit=max(count, llm_top_k()),
+            viewer_gender=viewer_gender,
         )
         pool = [row[1] for row in ranked]
         if pool:
