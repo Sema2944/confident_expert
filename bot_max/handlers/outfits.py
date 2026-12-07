@@ -5,7 +5,7 @@ import random
 
 from maxapi import Router, F
 from maxapi.context import MemoryContext
-from maxapi.types import MessageCreated, MessageCallback
+from maxapi.types import LinkButton, MessageCreated, MessageCallback
 
 from bot.routers.outfits import _s3_item_map
 from bot.storage import get_items, log_outfit_feedback, save_outfit_to_history
@@ -16,7 +16,9 @@ from bot_max.keyboards import (
 )
 from bot_max.states import MaxStates
 from config.settings import settings
+from services.outfit_gaps import suggest_missing_pieces
 from services.outfit_generation_service import OutfitService
+from services.visual_search_service import STORES, build_affiliate_link
 from services.subscription_service import can_generate_outfit, increment_outfit_count
 
 logger = logging.getLogger(__name__)
@@ -181,6 +183,7 @@ async def _generate_outfit(bot, chat_id, user_id, context: MemoryContext):
             file_ids.extend(fids)
     await context.update_data(
         last_outfit_items=outfit.items,
+        last_outfit_issues=list(getattr(outfit, "issues", None) or []),
         last_occasion=occasion,
         last_season=season,
     )
@@ -222,3 +225,48 @@ async def cb_reroll(event: MessageCallback, context: MemoryContext):
     if chat_id:
         await event.bot.send_message(chat_id=chat_id, text="🔄 Подбираю другой вариант…")
     await _generate_outfit(event.bot, chat_id, user_id, context)
+
+
+@router.message_callback(F.callback.payload == "outfit:gaps")
+async def cb_gaps(event: MessageCallback, context: MemoryContext):
+    """Те же недостающие вещи и те же магазины, что в Telegram."""
+    await event.answer()
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    data = await context.get_data()
+    payload = data.get("last_outfit_items") or {}
+    if not payload:
+        await event.bot.send_message(chat_id=chat_id, text="Не вижу последний образ. Подбери образ ещё раз.")
+        return
+    gender = data.get("viewer_gender")
+    suggestions = suggest_missing_pieces(
+        set(payload),
+        issues=list(data.get("last_outfit_issues") or []),
+        season=data.get("last_season"),
+        gender=gender if gender in ("male", "female") else None,
+    )
+    await event.bot.send_message(chat_id=chat_id, text="Вот чего этому образу не хватает:")
+    for item in suggestions:
+        buttons = []
+        for store_key in ("lamoda", "wildberries", "ozon"):
+            url = build_affiliate_link(store_key, item["query"])
+            if not url:
+                continue
+            info = STORES.get(store_key, {})
+            buttons.append(LinkButton(
+                text=f"{info.get('emoji', '🛒')} {info.get('name', store_key)}",
+                url=url,
+            ))
+        attachments = [_inline_gap_keyboard(buttons)] if buttons else None
+        await event.bot.send_message(
+            chat_id=chat_id,
+            text=item["title"],
+            attachments=attachments,
+        )
+
+
+def _inline_gap_keyboard(buttons: list) -> object:
+    from bot_max.keyboards import _inline_kb
+
+    return _inline_kb([buttons])

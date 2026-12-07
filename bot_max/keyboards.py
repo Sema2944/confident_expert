@@ -82,6 +82,9 @@ def outfit_reaction_keyboard() -> AttachmentButton:
             CallbackButton(text="🔄 Другой вариант", payload="outfit:reroll"),
         ],
         [
+            CallbackButton(text="Чего не хватает", payload="outfit:gaps"),
+        ],
+        [
             CallbackButton(text="🏠 Меню", payload="action:menu"),
         ],
     ])

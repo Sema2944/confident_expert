@@ -34,6 +34,7 @@ from services.subscription_service import (
 from config.categories import normalize_category
 from bot.states import BotStates
 from services.image_service import ImageService
+from services.outfit_gaps import suggest_missing_pieces
 from services.outfit_generation_service import (
     ADD_TOP_MESSAGE,
     OutfitResult,
@@ -1239,14 +1240,19 @@ async def _generate_and_show_multi_outfits(
             occasion=occasion,
             season=season,
         )
+        showed = False
         if outfit_image:
             await safe_answer_photo(message,
                 photo=BufferedInputFile(outfit_image, filename=f"outfit_{i + 1}.png"),
             )
+            showed = True
         else:
             outfit_file_ids = _collect_outfit_file_ids(outfit.items)
             if outfit_file_ids:
                 await _send_outfit_item_photos(message, items, outfit.items, user_id)
+                showed = True
+        if not showed:
+            continue
 
         if outfit.description:
             await message.answer(outfit.description)
@@ -1268,20 +1274,27 @@ async def _generate_and_show_multi_outfits(
     )
     await state.set_state(BotStates.menu)
 
-    if outfits_data:
-        await increment_outfit_count(user_id)
+    if not outfits_data:
+        await message.answer(
+            "Не получилось показать образы. Попробуй ещё раз чуть позже.",
+            reply_markup=menu_keyboard(),
+        )
+        await state.set_state(BotStates.menu)
+        return
 
-    await message.answer(
-        "Купить вещи образа — кнопкой «Купить 1», «Купить 2» или «Купить 3». "
-        "Цифра сохраняет образ, 👗 показывает его на манекене.",
-        reply_markup=outfit_choice_keyboard(len(outfits)),
-    )
+    await increment_outfit_count(user_id)
 
-    if len(outfits) < 3:
+    if len(outfits_data) == 1:
+        hint = "«Сохранить» запоминает образ, «На манекене» показывает его на фигуре."
+    else:
+        hint = "Цифра сохраняет образ, «На манекене» показывает его на фигуре."
+    await message.answer(hint, reply_markup=outfit_choice_keyboard(len(outfits_data)))
+
+    if len(outfits_data) < 3:
         if winter_office(occasion, season):
-            await message.answer(f"Показано {len(outfits)} из 3. {WINTER_OFFICE_FEW_WARM}")
+            await message.answer(f"Показано {len(outfits_data)} из 3. {WINTER_OFFICE_FEW_WARM}")
         else:
-            await message.answer(f"Показано {len(outfits)} из 3 — добавь больше вещей для разнообразия.")
+            await message.answer(f"Показано {len(outfits_data)} из 3 — добавь больше вещей для разнообразия.")
     if shoes_note:
         await message.answer(shoes_note)
 
@@ -1459,9 +1472,29 @@ async def outfit_pick(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
-@router.callback_query(F.data.regexp(r"^outfit:buy:\d+$"))
-async def buy_outfit_number(callback: CallbackQuery, state: FSMContext) -> None:
-    """Покупка конкретного образа без предварительного нажатия цифры."""
+_ALREADY_IN_WARDROBE = (
+    "Эти вещи уже в твоём гардеробе, покупать их не нужно. "
+    "Нажми «Чего не хватает» — покажу 2–3 вещи, которых в образе нет."
+)
+
+
+def _gap_store_rows(query: str) -> list[InlineKeyboardButton]:
+    buttons = []
+    for store_key in ("lamoda", "wildberries", "ozon"):
+        url = build_affiliate_link(store_key, query)
+        if not url:
+            continue
+        info = STORES.get(store_key, {})
+        buttons.append(InlineKeyboardButton(
+            text=f"{info.get('emoji', '🛒')} {info.get('name', store_key.capitalize())}",
+            url=url,
+        ))
+    return buttons
+
+
+@router.callback_query(F.data.regexp(r"^outfit:gaps:\d+$"))
+async def outfit_gaps(callback: CallbackQuery, state: FSMContext) -> None:
+    """2–3 вещи, которых в показанном образе нет, со ссылками на поиск."""
     try:
         await callback.answer()
     except Exception:
@@ -1476,75 +1509,56 @@ async def buy_outfit_number(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     multi = data.get("multi_outfits") or []
     if number < 1 or number > len(multi):
-        await callback.message.answer(
-            "Какой образ купить? Нажми «Купить 1», «Купить 2» или «Купить 3»."
-        )
+        await callback.message.answer("Не вижу этот образ. Подбери образы ещё раз.")
         return
-    await state.update_data(picked_outfit_index=number - 1)
-    await buy_outfit(callback, state)
+    chosen = multi[number - 1] or {}
+    details = chosen.get("items_details") or {}
+    slots = set(details) or set((chosen.get("items_payload") or {}))
+    gender = data.get("viewer_gender")
+    suggestions = suggest_missing_pieces(
+        slots,
+        issues=list(chosen.get("issues") or []),
+        season=data.get("last_season"),
+        gender=gender if gender in ("male", "female") else None,
+    )
+    await callback.message.answer("Вот чего этому образу не хватает:")
+    for item in suggestions:
+        rows = _gap_store_rows(item["query"])
+        markup = InlineKeyboardMarkup(inline_keyboard=[rows]) if rows else None
+        await callback.message.answer(item["title"], reply_markup=markup)
 
 
-@router.callback_query(F.data == "outfit:buy")
-async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
-    """Отдельные сообщения с кнопками магазинов для каждой вещи в выбранном образе."""
+@router.callback_query(F.data.regexp(r"^outfit:buy:\d+$"))
+async def buy_outfit_number(callback: CallbackQuery, state: FSMContext) -> None:
+    """Старая кнопка покупки больше не предлагает купить вещи из гардероба."""
     try:
         await callback.answer()
     except Exception:
         pass
-    if not callback.message:
+    if not callback.message or not callback.data:
         return
-
+    try:
+        number = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
     data = await state.get_data()
-    pick_idx = data.get("picked_outfit_index")
-    multi_outfits = data.get("multi_outfits", [])
-
-    if pick_idx is None or pick_idx < 0 or pick_idx >= len(multi_outfits):
-        await callback.message.answer(
-            "Какой образ купить? Нажми «Купить 1», «Купить 2» или «Купить 3»."
-        )
+    multi = data.get("multi_outfits") or []
+    if number < 1 or number > len(multi):
+        await callback.message.answer("Не вижу этот образ. Подбери образы ещё раз.")
         return
+    await callback.message.answer(_ALREADY_IN_WARDROBE)
 
-    chosen = multi_outfits[pick_idx]
-    items_details = chosen.get("items_details", {})
 
-    if not items_details:
-        await callback.message.answer("Не удалось определить вещи в образе.")
-        return
-
-    _CAT_EMOJI = {
-        "top": "👕", "bottom": "👖", "outerwear": "🧥", "shoes": "👟",
-        "onepiece": "👔", "dress": "👗", "accessories": "🧢",
-    }
-    from bot.utils.translate import item_label
-
-    for cat, detail in items_details.items():
-        label = item_label({**detail, "category": cat})
-        if not label:
-            continue
-
-        search_q = f"{label} женский".strip()
-        emoji = _CAT_EMOJI.get(cat, "📦")
-
-        buttons = []
-        for store_key in ["lamoda", "wildberries", "ozon"]:
-            url = build_affiliate_link(store_key, search_q)
-            if url:
-                info = STORES.get(store_key, {})
-                buttons.append(
-                    InlineKeyboardButton(
-                        text=f"{info.get('emoji', '🛒')} {info.get('name', store_key.capitalize())}",
-                        url=url,
-                    )
-                )
-        if not buttons:
-            continue
-
-        await callback.message.answer(
-            f"🔍 {emoji} {label}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]),
-        )
-
-    await callback.message.answer("Ссылки выше — по каждой вещи образа.")
+@router.callback_query(F.data == "outfit:buy")
+async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
+    """Старая кнопка «Купить образ» ведёт к «Чего не хватает», а не в магазин."""
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if callback.message:
+        await callback.message.answer(_ALREADY_IN_WARDROBE)
 
 
 @router.callback_query(F.data == "outfit:change_base")

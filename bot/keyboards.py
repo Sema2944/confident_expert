@@ -296,24 +296,24 @@ def after_upload_capsule_keyboard(capsule_names: list[str], item_id: int) -> Inl
 
 
 def outfit_choice_keyboard(count: int) -> InlineKeyboardMarkup:
-    """Цифры, манекен и покупка у каждого образа, новый подбор того же повода."""
-    num_row = []
+    """Сохранить, манекен и пробелы — только у показанных образов."""
+    save_row = []
     viz_row = []
-    buy_row = []
+    gap_row = []
     for i in range(1, count + 1):
-        num_row.append(InlineKeyboardButton(text=f"{i}\u20e3", callback_data=f"outfit:pick:{i}"))
-        viz_row.append(InlineKeyboardButton(text=f"👗 {i}", callback_data=f"outfit:visualize:{i}"))
-        buy_row.append(InlineKeyboardButton(text=f"🛒 Купить {i}", callback_data=f"outfit:buy:{i}"))
+        save = "Сохранить" if count == 1 else f"Сохранить {i}"
+        mannequin = "На манекене" if count == 1 else f"На манекене {i}"
+        gaps = "Чего не хватает" if count == 1 else f"Чего не хватает {i}"
+        save_row.append(InlineKeyboardButton(text=save, callback_data=f"outfit:pick:{i}"))
+        viz_row.append(InlineKeyboardButton(text=mannequin, callback_data=f"outfit:visualize:{i}"))
+        gap_row.append(InlineKeyboardButton(text=gaps, callback_data=f"outfit:gaps:{i}"))
     rows = []
-    if num_row:
-        rows.append(num_row)
+    if save_row:
+        rows.append(save_row)
     if viz_row:
         rows.append(viz_row)
-    if buy_row:
-        rows.append(buy_row)
-    rows.append([
-        InlineKeyboardButton(text="🛒 Купить образ", callback_data="outfit:buy"),
-    ])
+    if gap_row:
+        rows.append(gap_row)
     rows.append([
         InlineKeyboardButton(text="🔄 Подобрать другие", callback_data="outfit:change_base"),
     ])
