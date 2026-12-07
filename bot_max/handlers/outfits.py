@@ -217,11 +217,16 @@ async def cb_reroll(event: MessageCallback, context: MemoryContext):
     await event.answer()
     user_id = event.callback.user.user_id
     data = await context.get_data()
+    chat_id = event.message.recipient.chat_id if event.message else None
+    allowed, reason = await can_generate_outfit(user_id)
+    if not allowed:
+        if chat_id:
+            await event.bot.send_message(chat_id=chat_id, text=reason, attachments=[menu_keyboard()])
+        return
     await log_outfit_feedback(
         user_id, data.get("last_occasion", ""), data.get("last_season", ""),
         "reroll", data.get("last_outfit_items", {}),
     )
-    chat_id = event.message.recipient.chat_id if event.message else None
     if chat_id:
         await event.bot.send_message(chat_id=chat_id, text="🔄 Подбираю другой вариант…")
     await _generate_outfit(event.bot, chat_id, user_id, context)

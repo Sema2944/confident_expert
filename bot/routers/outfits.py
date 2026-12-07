@@ -567,6 +567,13 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         if not callback.message:
             return
 
+        allowed, reason = await can_generate_outfit(callback.from_user.id)
+        if not allowed:
+            await record_paywall_hit(callback.from_user.id)
+            text, keyboard = await club_paywall(callback.from_user.id)
+            await callback.message.answer(text or reason, reply_markup=keyboard)
+            return
+
         await callback.message.answer("Собираю альтернативный вариант…")
         await _log_outfit_event(
             "outfit_reroll", callback.message, user_id=callback.from_user.id, occasion=occasion_code, season=season
@@ -656,7 +663,11 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             occasion_code=occasion_code,
             season=season,
             image_prompt=new_outfit.image_prompt,
+            why=new_outfit.why or new_outfit.description,
+            issues=new_outfit.issues,
+            score=new_outfit.score,
         )
+        await increment_outfit_count(callback.from_user.id)
         await _log_outfit_event(
             "outfit_shown", callback.message, user_id=callback.from_user.id, occasion=occasion_code, season=season
         )
