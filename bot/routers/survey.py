@@ -128,6 +128,9 @@ async def survey_skip(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(BotStates.survey_waiting_text)
 async def survey_free_text(message: Message, state: FSMContext) -> None:
+    from bot.routers.menu import leave_navigation_text
+    if await leave_navigation_text(message, state):
+        return
     try:
         data = await state.get_data()
         rating = data.get("survey_rating")

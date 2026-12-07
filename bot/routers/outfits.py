@@ -9,11 +9,19 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 
 from bot.keyboards import (
     after_like_keyboard, after_why_keyboard, base_item_select_keyboard,
+    capsule_optional_keyboard, capsule_select_keyboard,
     mannequin_review_keyboard, menu_keyboard, occasion_keyboard, outfit_choice_keyboard,
-    outfit_reaction_keyboard, season_keyboard,
+    outfit_reaction_keyboard,
 )
 from bot.routers.payment import club_paywall
-from bot.storage import get_items, get_user_capsules, log_outfit_feedback, record_paywall_hit, save_outfit_to_history
+from bot.storage import (
+    get_items,
+    get_user_capsules,
+    is_location_confirmed,
+    log_outfit_feedback,
+    record_paywall_hit,
+    save_outfit_to_history,
+)
 from config.settings import settings
 from services.subscription_service import (
     can_generate_mannequin,
@@ -939,11 +947,13 @@ async def improve_outfit_before_mannequin(callback: CallbackQuery, state: FSMCon
 @router.message(F.text.in_({"✨ Собрать образ", "👗 Собрать образы", "Образы"}))
 async def request_outfit(message: Message, state: FSMContext) -> None:
     await state.set_state(BotStates.request_occasion)
+    await state.update_data(pending_base_item_id=None, capsule_items_ids=None)
     await message.answer(
         "Куда ты сегодня идёшь?\n"
         "Я подберу вариант, который будет уместным и уверенным.",
-        reply_markup=occasion_keyboard(),
+        reply_markup=menu_keyboard(),
     )
+    await message.answer("Выбери повод:", reply_markup=occasion_keyboard())
 
 
 SEASONS = {
@@ -951,28 +961,197 @@ SEASONS = {
     "🍂 Весна/осень": "demi",
     "☀️ Лето": "summer",
 }
+_SEASON_CODES = set(SEASONS.values())
 
 
-async def start_occasion(message: Message, state: FSMContext, occasion: str) -> None:
-    capsules = await get_user_capsules(message.from_user.id)
-    if capsules:
-        from bot.keyboards import capsule_select_keyboard
-        await message.answer(
-            "Собрать из капсулы или всего гардероба?",
-            reply_markup=capsule_select_keyboard(capsules, occasion),
-        )
+async def pause_for_city(message: Message, state: FSMContext, user_id: int, pending: dict) -> bool:
+    """True — вопрос о городе уже на экране, подбор ещё не начат."""
+    if await is_location_confirmed(user_id):
+        return False
+    await state.set_state(BotStates.setting_city)
+    await state.update_data(pending_after_city={"user_id": user_id, **pending})
+    from bot.routers.menu import ask_city
+    await ask_city(message, state)
+    return True
+
+
+async def resume_after_city(message: Message, state: FSMContext, user_id: int | None = None) -> None:
+    data = await state.get_data()
+    pending = dict(data.get("pending_after_city") or {})
+    await state.update_data(pending_after_city=None)
+    if not pending:
+        return
+    uid = int(pending.get("user_id") or user_id or 0)
+    kind = pending.get("kind")
+    if kind == "quick":
+        await _resume_quick_outfit(message, state, uid)
+        return
+    if kind == "occasion":
+        await start_occasion(message, state, pending.get("occasion") or "casual", user_id=uid)
+
+
+async def _resume_quick_outfit(message: Message, state: FSMContext, user_id: int) -> None:
+    from services.weather_service import detect_season_for_user
+    season, weather_msg = await detect_season_for_user(user_id)
+    if weather_msg:
+        await message.answer(weather_msg)
+    await _generate_and_show_outfit(
+        message=message,
+        state=state,
+        occasion_code="casual",
+        season=season,
+        user_id=user_id,
+    )
+
+
+async def _remember_weather(message: Message, state: FSMContext, user_id: int) -> str:
+    from datetime import date
+    from services.weather_service import detect_season_for_user
+    season, weather_msg = await detect_season_for_user(user_id)
+    data = await state.get_data()
+    today = date.today().isoformat()
+    if weather_msg and data.get("last_weather_date") != today:
+        await message.answer(weather_msg)
+        await state.update_data(last_weather_date=today)
+    return season
+
+
+async def _generate_from_occasion(message: Message, state: FSMContext, occasion: str, user_id: int) -> None:
+    """Сразу подбор по всему гардеробу, как «Бот выберет сам». Капсула — отдельная кнопка."""
+    data = await state.get_data()
+    base_id = data.get("pending_base_item_id")
+    exclude_id = data.get("exclude_base_item_id")
+    capsule_ids = data.get("capsule_items_ids")
+    await state.update_data(pending_base_item_id=None, exclude_base_item_id=None)
+
+    items = await get_items(user_id)
+    if capsule_ids:
+        allowed = set(capsule_ids)
+        filtered = [item for item in items if item.get("id") in allowed]
+        await state.update_data(capsule_items_ids=None)
+        if filtered:
+            items = filtered
+    if not items:
+        await message.answer("Гардероб пуст.", reply_markup=menu_keyboard())
         await state.set_state(BotStates.menu)
         return
 
-    # Show base item selection
-    await _show_base_selection(message, state, occasion)
+    season = await _remember_weather(message, state, user_id)
+    base_item = None
+    if base_id:
+        base_item = next((item for item in items if item.get("id") == base_id), None)
+        if base_item is None:
+            full = await get_items(user_id)
+            base_item = next((item for item in full if item.get("id") == base_id), None)
+            if base_item is not None:
+                items = [*items, base_item]
+        if base_item is None:
+            await message.answer("Вещь не найдена.", reply_markup=menu_keyboard())
+            await state.set_state(BotStates.menu)
+            return
+    else:
+        pool = items
+        if exclude_id is not None:
+            alternative = [item for item in items if item.get("id") != exclude_id]
+            if alternative:
+                pool = alternative
+        base_item = outfit_service.pick_base_item(pool, season, occasion=occasion)
+        if base_item is None and pool is not items:
+            base_item = outfit_service.pick_base_item(items, season, occasion=occasion)
+        if base_item is None:
+            lines = [WINTER_OFFICE_FEW_WARM] if winter_office(occasion, season) else []
+            await message.answer(
+                "\n".join(lines) or "Не удалось выбрать базовую вещь.",
+                reply_markup=menu_keyboard(),
+            )
+            await state.set_state(BotStates.menu)
+            return
+
+    await _generate_and_show_multi_outfits(
+        message=message,
+        state=state,
+        occasion=occasion,
+        season=season,
+        base_item_id=base_item["id"],
+        items=items,
+        base_item=base_item,
+        user_id=user_id,
+        base_is_auto=not base_id,
+    )
+    if not capsule_ids and await get_user_capsules(user_id):
+        await message.answer(
+            "Капсула необязательна. Можно собрать образ только из неё:",
+            reply_markup=capsule_optional_keyboard(occasion),
+        )
+
+
+async def start_occasion(
+    message: Message,
+    state: FSMContext,
+    occasion: str,
+    user_id: int = 0,
+    *,
+    locked: bool = False,
+) -> None:
+    user_id = _actor_id(message, user_id)
+    if await pause_for_city(
+        message,
+        state,
+        user_id,
+        {"kind": "occasion", "occasion": occasion},
+    ):
+        return
+    if locked:
+        await _generate_from_occasion(message, state, occasion, user_id)
+        return
+    if user_id in _MULTI_BUSY:
+        await message.answer("Уже подбираю, подожди немного")
+        return
+    _MULTI_BUSY.add(user_id)
+    try:
+        await _generate_from_occasion(message, state, occasion, user_id)
+    finally:
+        _MULTI_BUSY.discard(user_id)
+
+
+@router.callback_query(F.data.startswith("occ:"))
+@_single_flight
+async def occasion_picked(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    code = callback.data.split(":", 1)[1]
+    if code not in OCCASION_TITLES and code != "casual":
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
+    await state.set_state(BotStates.menu)
+    await start_occasion(callback.message, state, code, user_id=callback.from_user.id, locked=True)
+
+
+@router.callback_query(F.data.startswith("season:"))
+async def season_picked(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    code = callback.data.split(":", 1)[1]
+    if code not in _SEASON_CODES:
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
+    data = await state.get_data()
+    occasion = data.get("occasion") or data.get("pending_occasion") or data.get("last_occasion_code") or "casual"
+    await start_occasion(callback.message, state, occasion, user_id=callback.from_user.id)
 
 
 @router.message(BotStates.request_occasion, F.text)
 async def set_occasion(message: Message, state: FSMContext) -> None:
-    if message.text == "🏠 Меню":
-        await state.set_state(BotStates.menu)
-        await message.answer("Главное меню:", reply_markup=menu_keyboard())
+    from bot.routers.menu import leave_menu_button
+    if await leave_menu_button(message, state):
         return
 
     from bot.free_text import interpret_free_text
@@ -1154,8 +1333,12 @@ async def _generate_and_show_multi_outfits(
     )
     await state.set_state(BotStates.menu)
 
+    if outfits_data:
+        await increment_outfit_count(user_id)
+
     await message.answer(
-        "Какой нравится? Цифра — выбрать образ, 👗 — показать его на манекене.",
+        "Купить вещи образа — кнопкой «Купить 1», «Купить 2» или «Купить 3». "
+        "Цифра сохраняет образ, 👗 показывает его на манекене.",
         reply_markup=outfit_choice_keyboard(len(outfits)),
     )
 
@@ -1177,8 +1360,12 @@ async def base_item_selected(callback: CallbackQuery, state: FSMContext) -> None
         pass
     if not callback.message:
         return
-    parts = callback.data.split(":")
-    item_id = int(parts[2])
+    parts = (callback.data or "").split(":")
+    try:
+        item_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
     occasion = parts[3] if len(parts) > 3 else "casual"
 
     user_id = callback.from_user.id
@@ -1232,7 +1419,11 @@ async def base_auto_selected(callback: CallbackQuery, state: FSMContext) -> None
         pass
     if not callback.message:
         return
-    occasion = callback.data.split(":")[2] if len(callback.data.split(":")) > 2 else "casual"
+    parts = (callback.data or "").split(":")
+    if len(parts) < 3 or not parts[2]:
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
+    occasion = parts[2]
 
     user_id = callback.from_user.id
     items = await get_items(user_id)
@@ -1318,8 +1509,6 @@ async def outfit_pick(callback: CallbackQuery, state: FSMContext) -> None:
         image_prompt=image_prompt,
     )
 
-    await increment_outfit_count(callback.from_user.id)
-
     # Save to history
     history_ids = [fid for fids in items_payload.values() for fid in fids if fid]
     try:
@@ -1333,6 +1522,31 @@ async def outfit_pick(callback: CallbackQuery, state: FSMContext) -> None:
         f"Отлично, образ {pick_idx + 1} сохранён! Что думаешь?",
         reply_markup=outfit_reaction_keyboard(),
     )
+
+
+@router.callback_query(F.data.regexp(r"^outfit:buy:\d+$"))
+async def buy_outfit_number(callback: CallbackQuery, state: FSMContext) -> None:
+    """Покупка конкретного образа без предварительного нажатия цифры."""
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    try:
+        number = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
+    data = await state.get_data()
+    multi = data.get("multi_outfits") or []
+    if number < 1 or number > len(multi):
+        await callback.message.answer(
+            "Какой образ купить? Нажми «Купить 1», «Купить 2» или «Купить 3»."
+        )
+        return
+    await state.update_data(picked_outfit_index=number - 1)
+    await buy_outfit(callback, state)
 
 
 @router.callback_query(F.data == "outfit:buy")
@@ -1351,7 +1565,7 @@ async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
 
     if pick_idx is None or pick_idx < 0 or pick_idx >= len(multi_outfits):
         await callback.message.answer(
-            "Сначала выбери образ — нажми 1️⃣, 2️⃣ или 3️⃣"
+            "Какой образ купить? Нажми «Купить 1», «Купить 2» или «Купить 3»."
         )
         return
 
@@ -1395,17 +1609,13 @@ async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]),
         )
 
-    await callback.message.answer(
-        "🏠 Вернуться в меню",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu")]]
-        ),
-    )
+    await callback.message.answer("Ссылки выше — по каждой вещи образа.")
 
 
 @router.callback_query(F.data == "outfit:change_base")
+@_single_flight
 async def change_base(callback: CallbackQuery, state: FSMContext) -> None:
-    """Change base item and regenerate."""
+    """Новый подбор на тот же повод."""
     try:
         await callback.answer()
     except Exception:
@@ -1414,14 +1624,24 @@ async def change_base(callback: CallbackQuery, state: FSMContext) -> None:
         return
     data = await state.get_data()
     occasion = data.get("last_occasion_code") or data.get("pending_occasion") or "casual"
-    await _show_base_selection(callback.message, state, occasion, user_id=callback.from_user.id)
+    await state.update_data(
+        exclude_base_item_id=data.get("last_base_item_id"),
+        pending_base_item_id=None,
+        capsule_items_ids=None,
+    )
+    await start_occasion(
+        callback.message,
+        state,
+        occasion,
+        user_id=callback.from_user.id,
+        locked=True,
+    )
 
 
 @router.message(BotStates.request_season, F.text)
 async def set_season(message: Message, state: FSMContext) -> None:
-    if message.text == "🏠 Меню":
-        await state.set_state(BotStates.menu)
-        await message.answer("Главное меню:", reply_markup=menu_keyboard())
+    from bot.routers.menu import leave_menu_button
+    if await leave_menu_button(message, state):
         return
 
     season = SEASONS.get(message.text)
@@ -1478,13 +1698,50 @@ async def action_outfit(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
     except Exception:
         pass
-    await state.set_state(BotStates.request_occasion)
     if callback.message:
-        await callback.message.answer(
-            "Куда ты сегодня идёшь?\n"
-            "Я подберу вариант, который будет уместным и уверенным.",
-            reply_markup=occasion_keyboard(),
-        )
+        await request_outfit(callback.message, state)
+
+
+@router.callback_query(F.data.startswith("outfit:baseitem:"))
+async def outfit_from_item(callback: CallbackQuery, state: FSMContext) -> None:
+    """Карточка вещи: повод, затем подбор с этой вещью как базовой."""
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    try:
+        item_id = int(callback.data.rsplit(":", 1)[-1])
+    except ValueError:
+        await callback.message.answer("Меню обновилось", reply_markup=menu_keyboard())
+        return
+    await state.update_data(pending_base_item_id=item_id, capsule_items_ids=None, exclude_base_item_id=None)
+    await state.set_state(BotStates.request_occasion)
+    await callback.message.answer(
+        "Соберу образ с этой вещью. Куда ты сегодня идёшь?",
+        reply_markup=menu_keyboard(),
+    )
+    await callback.message.answer("Выбери повод:", reply_markup=occasion_keyboard())
+
+
+@router.callback_query(F.data.startswith("capsule:optional:"))
+async def capsule_optional(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.data:
+        return
+    occasion = callback.data.split(":", 2)[2] if callback.data.count(":") >= 2 else "casual"
+    capsules = await get_user_capsules(callback.from_user.id)
+    if not capsules:
+        await callback.message.answer("Капсул пока нет.", reply_markup=menu_keyboard())
+        return
+    await callback.message.answer(
+        "Выбери капсулу — соберу образ только из неё.",
+        reply_markup=capsule_select_keyboard(capsules, occasion),
+    )
 
 
 @router.callback_query(F.data == "action:menu")
@@ -1508,6 +1765,13 @@ async def action_reroll_same(callback: CallbackQuery, state: FSMContext) -> None
         return
     data = await state.get_data()
     occasion_code = data.get("last_occasion_code", "casual")
+    if await pause_for_city(
+        callback.message,
+        state,
+        callback.from_user.id,
+        {"kind": "occasion", "occasion": occasion_code},
+    ):
+        return
     await callback.message.answer("Собираю ещё один вариант…")
     from services.weather_service import detect_season_for_user
     season, _ = await detect_season_for_user(callback.from_user.id)

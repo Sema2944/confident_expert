@@ -259,6 +259,10 @@ def _item_actions_keyboard(item_id: int, *, cutout_ok: bool = False) -> InlineKe
         tools.insert(0, InlineKeyboardButton(text="✨ Улучшить фото", callback_data=f"item:enhance:{item_id}"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(
+                text="✨ Собрать образ с этой вещью",
+                callback_data=f"outfit:baseitem:{item_id}",
+            )],
             [
                 InlineKeyboardButton(text="🗑 Удалить", callback_data=f"item:delete:{item_id}"),
                 InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"item:rename:{item_id}"),
@@ -485,6 +489,10 @@ def _item_line(idx: int, item: dict) -> str:
 def _item_detail_keyboard(item_id: int) -> InlineKeyboardMarkup:
     """Клавиатура для карточки конкретной вещи."""
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="✨ Собрать образ с этой вещью",
+            callback_data=f"outfit:baseitem:{item_id}",
+        )],
         [
             InlineKeyboardButton(text="🗑 Удалить", callback_data=f"item:delete:{item_id}"),
             InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"item:rename:{item_id}"),
@@ -623,9 +631,8 @@ async def upload_start_short(message: Message, state: FSMContext) -> None:
 
 @router.message(BotStates.upload_category, F.text)
 async def set_category(message: Message, state: FSMContext) -> None:
-    if message.text == "🏠 Меню":
-        await state.set_state(BotStates.menu)
-        await message.answer("Главное меню:", reply_markup=menu_keyboard())
+    from bot.routers.menu import leave_menu_button
+    if await leave_menu_button(message, state):
         return
 
     category = normalize_category(message.text)
@@ -1086,6 +1093,14 @@ async def manual_formality_selected(callback: CallbackQuery, state: FSMContext) 
 @router.message(BotStates.manual_enter_price, F.text)
 async def manual_price_entered(message: Message, state: FSMContext) -> None:
     """Шаг 6: введена цена → сохранить вещь."""
+    from bot.navigation import is_main_menu_text
+    from bot.routers.menu import leave_navigation_text
+    if is_main_menu_text(message.text):
+        from bot.routers.menu import run_main_menu_action
+        await run_main_menu_action(message, state)
+        return
+    if await leave_navigation_text(message, state):
+        return
     if _is_price_escape(message.text):
         await _leave_price_prompt(message, state)
         return
@@ -1232,7 +1247,10 @@ async def back_to_menu_from_upload(message: Message, state: FSMContext) -> None:
 
 
 @router.message(BotStates.upload_photos)
-async def upload_photo_prompt(message: Message) -> None:
+async def upload_photo_prompt(message: Message, state: FSMContext) -> None:
+    from bot.routers.menu import leave_navigation_text
+    if await leave_navigation_text(message, state):
+        return
     await message.answer("Нужно отправить фото.")
 
 
@@ -1361,6 +1379,13 @@ async def request_set_price(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(BotStates.editing_price, F.text)
 async def handle_price_input(message: Message, state: FSMContext) -> None:
+    from bot.navigation import is_main_menu_text
+    from bot.routers.menu import leave_navigation_text, run_main_menu_action
+    if is_main_menu_text(message.text):
+        await run_main_menu_action(message, state)
+        return
+    if await leave_navigation_text(message, state):
+        return
     if _is_price_escape(message.text):
         await _leave_price_prompt(message, state)
         return
@@ -1401,6 +1426,9 @@ async def wardrobe_back_to_menu(message: Message, state: FSMContext) -> None:
 
 @router.message(BotStates.wardrobe_view, WardrobeRenamePending(), F.text)
 async def rename_wardrobe_item(message: Message, state: FSMContext) -> None:
+    from bot.routers.menu import leave_navigation_text
+    if await leave_navigation_text(message, state):
+        return
     data = await state.get_data()
     item_id = data.get("rename_item_id")
     if not item_id:
@@ -1464,6 +1492,15 @@ async def quick_first_outfit(callback: CallbackQuery, state: FSMContext) -> None
     items = await get_items(callback.from_user.id)
     if len(items) < 2:
         await callback.message.answer("Добавь хотя бы 2 вещи для первого образа.")
+        return
+
+    from bot.routers.outfits import pause_for_city
+    if await pause_for_city(
+        callback.message,
+        state,
+        callback.from_user.id,
+        {"kind": "quick"},
+    ):
         return
 
     from services.weather_service import detect_season_for_user
@@ -1732,10 +1769,12 @@ async def handle_check_photo(message: Message, state: FSMContext) -> None:
         )
 
 
-@router.message(BotStates.check_compatibility, F.text == "🏠 Меню")
-async def check_back(message: Message, state: FSMContext) -> None:
-    await state.set_state(BotStates.menu)
-    await message.answer("Главное меню:", reply_markup=menu_keyboard())
+@router.message(BotStates.check_compatibility, F.text)
+async def check_text(message: Message, state: FSMContext) -> None:
+    from bot.routers.menu import leave_navigation_text
+    if await leave_navigation_text(message, state):
+        return
+    await message.answer("Пришли фото вещи или выбери кнопку меню.", reply_markup=menu_keyboard())
 
 
 # ── Task 15: советы стилиста ─────────────────────────────────────
@@ -1832,9 +1871,8 @@ async def capsule_create_start(callback: CallbackQuery, state: FSMContext) -> No
 
 @router.message(BotStates.capsule_create_name, F.text)
 async def capsule_create_name_handler(message: Message, state: FSMContext) -> None:
-    if message.text == "🏠 Меню":
-        await state.set_state(BotStates.menu)
-        await message.answer("Главное меню:", reply_markup=menu_keyboard())
+    from bot.routers.menu import leave_navigation_text
+    if await leave_navigation_text(message, state):
         return
     name = message.text.strip()[:50]
     if not name:
@@ -1879,12 +1917,12 @@ async def capsule_view(callback: CallbackQuery) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("capsule:delete:"))
-async def capsule_delete_handler(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.regexp(r"^capsule:delete_yes:\d+$"))
+async def capsule_delete_yes(callback: CallbackQuery) -> None:
     await _safe_answer(callback)
-    if not callback.message:
+    if not callback.message or not callback.data:
         return
-    capsule_id = int(callback.data.split(":")[2])
+    capsule_id = int(callback.data.rsplit(":", 1)[-1])
     deleted = await delete_capsule(callback.from_user.id, capsule_id)
     if deleted:
         await callback.message.answer("Капсула удалена.")
@@ -1892,6 +1930,26 @@ async def capsule_delete_handler(callback: CallbackQuery) -> None:
         await callback.message.answer("Не удалось удалить капсулу.")
     capsules = await get_user_capsules(callback.from_user.id)
     await callback.message.answer("💊 Твои капсулы:", reply_markup=capsule_list_keyboard(capsules))
+
+
+@router.callback_query(F.data.regexp(r"^capsule:delete_no:\d+$"))
+async def capsule_delete_no(callback: CallbackQuery) -> None:
+    await _safe_answer(callback)
+    if callback.message:
+        await callback.message.answer("Хорошо, капсулу не удаляю.")
+
+
+@router.callback_query(F.data.regexp(r"^capsule:delete:\d+$"))
+async def capsule_delete_handler(callback: CallbackQuery) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    capsule_id = int(callback.data.rsplit(":", 1)[-1])
+    from bot.keyboards import capsule_delete_confirm_keyboard
+    await callback.message.answer(
+        "Удалить капсулу?",
+        reply_markup=capsule_delete_confirm_keyboard(capsule_id),
+    )
 
 
 @router.callback_query(F.data.startswith("capsule:add:"))
@@ -2018,8 +2076,8 @@ async def capsule_gen_outfit(callback: CallbackQuery, state: FSMContext) -> None
     else:
         await state.update_data(capsule_items_ids=None)
 
-    from bot.routers.outfits import _show_base_selection
-    await _show_base_selection(callback.message, state, occasion, user_id=callback.from_user.id)
+    from bot.routers.outfits import start_occasion
+    await start_occasion(callback.message, state, occasion, user_id=callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("capsule:suggest:"))

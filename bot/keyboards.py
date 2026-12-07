@@ -9,73 +9,65 @@ from config.categories import (
 def menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="✨ Собрать образ")],
-            [KeyboardButton(text="📸 Добавить вещь")],
-            [KeyboardButton(text="⚙️ Ещё")],
+            [KeyboardButton(text="✨ Собрать образ"), KeyboardButton(text="📸 Добавить вещь")],
+            [KeyboardButton(text="👗 Мой гардероб"), KeyboardButton(text="💊 Капсулы")],
+            [KeyboardButton(text="🔥 Тренды"), KeyboardButton(text="💎 Подписка")],
         ],
         resize_keyboard=True,
+        is_persistent=True,
     )
 
 
 def more_menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="👗 Мой гардероб"), KeyboardButton(text="💊 Капсулы")],
-            [KeyboardButton(text="🔥 Тренды"), KeyboardButton(text="💎 Подписка")],
-            [KeyboardButton(text="🏠 Меню")],
-        ],
-        resize_keyboard=True,
-    )
+    """Подменю «Ещё» больше нет: старый вызов оставляет главное меню."""
+    return menu_keyboard()
 
 
-def occasion_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="🏢 Работа/офис"), KeyboardButton(text="💼 Собеседование")],
-            [KeyboardButton(text="💕 Свидание"), KeyboardButton(text="🎉 Вечеринка")],
-            [KeyboardButton(text="🚶 Прогулка"), KeyboardButton(text="🏃 Спорт")],
-            [KeyboardButton(text="🏠 Меню")],
-        ],
-        resize_keyboard=True,
-    )
+def occasion_keyboard() -> InlineKeyboardMarkup:
+    pairs = [
+        ("🏢 Работа/офис", "work_office"),
+        ("💼 Собеседование", "interview"),
+        ("💕 Свидание", "date"),
+        ("🎉 Вечеринка", "party"),
+        ("🚶 Прогулка", "walk"),
+        ("🏃 Спорт", "sport_active"),
+    ]
+    rows = []
+    for index in range(0, len(pairs), 2):
+        rows.append([
+            InlineKeyboardButton(text=label, callback_data=f"occ:{code}")
+            for label, code in pairs[index:index + 2]
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def season_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="❄️ Зима")],
-            [KeyboardButton(text="🍂 Весна/осень")],
-            [KeyboardButton(text="☀️ Лето")],
-            [KeyboardButton(text="🏠 Меню")],
-        ],
-        resize_keyboard=True,
-    )
+def season_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❄️ Зима", callback_data="season:winter")],
+        [InlineKeyboardButton(text="🍂 Весна/осень", callback_data="season:demi")],
+        [InlineKeyboardButton(text="☀️ Лето", callback_data="season:summer")],
+    ])
 
 
 def category_keyboard() -> ReplyKeyboardMarkup:
+    """Категория загрузки остаётся текстом кнопки. Снизу то же главное меню."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="👕 Верх"), KeyboardButton(text="👖 Низ")],
             [KeyboardButton(text="🧥 Верхняя одежда"), KeyboardButton(text="👟 Обувь")],
             [KeyboardButton(text="🧢 Аксессуары"), KeyboardButton(text="👔 Цельный образ")],
-            [KeyboardButton(text="🏠 Меню")],
+            *menu_keyboard().keyboard,
         ],
         resize_keyboard=True,
     )
 
 
 def photo_upload_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="🏠 Меню")]],
-        resize_keyboard=True,
-    )
+    return menu_keyboard()
 
 
 def wardrobe_view_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="🏠 Меню")]],
-        resize_keyboard=True,
-    )
+    return menu_keyboard()
 
 
 def mannequin_review_keyboard(*, can_improve: bool) -> InlineKeyboardMarkup:
@@ -212,7 +204,6 @@ def after_like_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="📸 Добавить вещь", callback_data="action:upload"),
-            InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu"),
         ],
     ])
 
@@ -226,21 +217,25 @@ def after_why_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="👗 Другой повод", callback_data="action:outfit"),
-            InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu"),
         ],
     ])
 
 
 def location_request_keyboard() -> ReplyKeyboardMarkup:
-    """Клавиатура с кнопкой геолокации + текстовый ввод."""
+    """Геокнопка только на время вопроса о городе, снизу остаётся главное меню."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📍 Отправить геолокацию", request_location=True)],
-            [KeyboardButton(text="⬅️ Пропустить (Москва)")],
+            *menu_keyboard().keyboard,
         ],
         resize_keyboard=True,
-        one_time_keyboard=True,
     )
+
+
+def city_skip_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Пропустить (Москва)", callback_data="city:skip"),
+    ]])
 
 
 # ── Capsule keyboards ──────────────────────────────────────────
@@ -366,25 +361,42 @@ def base_item_select_keyboard(items: list[dict], occasion: str) -> InlineKeyboar
         text="🎲 Бот выберет сам",
         callback_data=f"base:auto:{occasion}",
     )])
-    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def outfit_choice_keyboard(count: int) -> InlineKeyboardMarkup:
-    """Цифры, образ на манекене для каждого, купить, другая база, меню."""
+    """Цифры, манекен и покупка у каждого образа, новый подбор того же повода."""
     num_row = []
     viz_row = []
+    buy_row = []
     for i in range(1, count + 1):
         num_row.append(InlineKeyboardButton(text=f"{i}\u20e3", callback_data=f"outfit:pick:{i}"))
         viz_row.append(InlineKeyboardButton(text=f"👗 {i}", callback_data=f"outfit:visualize:{i}"))
-    rows = [num_row]
+        buy_row.append(InlineKeyboardButton(text=f"🛒 Купить {i}", callback_data=f"outfit:buy:{i}"))
+    rows = []
+    if num_row:
+        rows.append(num_row)
     if viz_row:
         rows.append(viz_row)
+    if buy_row:
+        rows.append(buy_row)
     rows.append([
         InlineKeyboardButton(text="🛒 Купить образ", callback_data="outfit:buy"),
     ])
     rows.append([
-        InlineKeyboardButton(text="🔄 Другая база", callback_data="outfit:change_base"),
-        InlineKeyboardButton(text="🏠 Меню", callback_data="action:menu"),
+        InlineKeyboardButton(text="🔄 Подобрать другие", callback_data="outfit:change_base"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def capsule_optional_keyboard(occasion: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="💊 Собрать из капсулы", callback_data=f"capsule:optional:{occasion}"),
+    ]])
+
+
+def capsule_delete_confirm_keyboard(capsule_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Да", callback_data=f"capsule:delete_yes:{capsule_id}"),
+        InlineKeyboardButton(text="Нет", callback_data=f"capsule:delete_no:{capsule_id}"),
+    ]])

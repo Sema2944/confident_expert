@@ -1,22 +1,107 @@
 from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
-from bot.keyboards import location_request_keyboard, menu_keyboard, more_menu_keyboard
+from bot.keyboards import city_skip_keyboard, location_request_keyboard, menu_keyboard
+from bot.navigation import (
+    ALWAYS_LEGACY_TEXTS,
+    MAIN_MENU_TEXTS,
+    STALE_REPLY_TEXTS,
+    is_always_legacy_text,
+    is_main_menu_text,
+    is_stale_reply_text,
+)
 from bot.states import BotStates
-from bot.storage import get_items, get_user_location, set_user_location
+from bot.storage import get_items, set_user_location
 from bot.utils.messages import HELP_MESSAGE, START_MESSAGE
 from services.wardrobe_analysis_service import analyze_wardrobe_gaps
+from services.weather_service import CITY_COORDS
 
 router = Router()
+
+
+async def show_fresh_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(BotStates.menu)
+    await message.answer("Главное меню:", reply_markup=menu_keyboard())
+
+
+async def run_main_menu_action(message: Message, state: FSMContext) -> None:
+    """Кнопка главного меню выходит из текущего шага и сразу делает своё действие."""
+    text = (message.text or "").strip()
+    await state.clear()
+    if text == "✨ Собрать образ":
+        from bot.routers.outfits import request_outfit
+        await request_outfit(message, state)
+        return
+    if text == "📸 Добавить вещь":
+        from bot.routers.wardrobe import upload_start
+        await upload_start(message, state)
+        return
+    if text == "👗 Мой гардероб":
+        from bot.routers.wardrobe import wardrobe_list
+        await wardrobe_list(message, state)
+        return
+    if text == "💊 Капсулы":
+        from bot.routers.wardrobe import capsules_menu
+        await capsules_menu(message, state)
+        return
+    if text == "🔥 Тренды":
+        from bot.routers.trends import send_trends
+        await send_trends(message)
+        return
+    if text == "💎 Подписка":
+        from bot.routers.payment import subscription_info
+        await subscription_info(message)
+        return
+    await show_fresh_menu(message, state)
+
+
+async def leave_menu_button(message: Message, state: FSMContext) -> bool:
+    """Главное меню и «Ещё»/«Меню». Тексты категорий и поводов сюда не входят."""
+    if is_main_menu_text(message.text):
+        await run_main_menu_action(message, state)
+        return True
+    if is_always_legacy_text(message.text):
+        await show_fresh_menu(message, state)
+        return True
+    return False
+
+
+async def leave_navigation_text(message: Message, state: FSMContext) -> bool:
+    """True, если текст был кнопкой и уже обработан. Такой текст не сохраняем."""
+    if await leave_menu_button(message, state):
+        return True
+    if is_stale_reply_text(message.text):
+        await show_fresh_menu(message, state)
+        return True
+    return False
+
+
+@router.message(F.text.in_(MAIN_MENU_TEXTS), StateFilter("*"))
+async def main_menu_button(message: Message, state: FSMContext) -> None:
+    await run_main_menu_action(message, state)
+
+
+@router.message(F.text.in_(ALWAYS_LEGACY_TEXTS), StateFilter("*"))
+async def legacy_menu_button(message: Message, state: FSMContext) -> None:
+    await show_fresh_menu(message, state)
+
+
+@router.message(
+    F.text.in_(STALE_REPLY_TEXTS),
+    ~StateFilter(BotStates.upload_category, BotStates.request_occasion, BotStates.request_season),
+)
+async def stale_reply_button(message: Message, state: FSMContext) -> None:
+    await show_fresh_menu(message, state)
 
 
 @router.message(Command("start", ignore_mention=True), StateFilter("*"))
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     from services.subscription_service import get_or_create_user, activate_subscription
-    user = await get_or_create_user(message.from_user.id, message.from_user.username)
+    await get_or_create_user(message.from_user.id, message.from_user.username)
 
     from config.settings import settings
     if settings.admin_id and message.from_user.id == settings.admin_id:
@@ -34,19 +119,6 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         except Exception:
             pass
 
-    city, lat, lon = await get_user_location(message.from_user.id)
-
-    # Первый запуск — нет координат и город дефолтный
-    if not lat and city == "Москва" and user.get("outfit_requests_count", 0) == 0:
-        await state.set_state(BotStates.setting_city)
-        await message.answer(
-            f"{START_MESSAGE}\n\n"
-            "📍 Где ты? Отправь геолокацию или напиши город —\n"
-            "я буду подбирать одежду по реальной погоде.",
-            reply_markup=location_request_keyboard(),
-        )
-        return
-
     items = await get_items(message.from_user.id)
     if not items:
         await message.answer(
@@ -62,14 +134,33 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         await message.answer(START_MESSAGE, reply_markup=menu_keyboard())
 
 
-@router.message(Command("city", ignore_mention=True), StateFilter("*"))
-async def cmd_set_city(message: Message, state: FSMContext) -> None:
+async def ask_city(message: Message, state: FSMContext) -> None:
     await state.set_state(BotStates.setting_city)
     await message.answer(
-        "📍 Где ты сейчас?\n\n"
-        "Отправь геолокацию (самый точный вариант) или напиши город текстом.",
+        "Перед учётом погоды — где ты?\n"
+        "Отправь геолокацию или напиши город.",
         reply_markup=location_request_keyboard(),
     )
+    await message.answer(
+        "Если не хочешь указывать город, нажми «Пропустить (Москва)».",
+        reply_markup=city_skip_keyboard(),
+    )
+
+
+@router.message(Command("city", ignore_mention=True), StateFilter("*"))
+async def cmd_set_city(message: Message, state: FSMContext) -> None:
+    await ask_city(message, state)
+
+
+async def _finish_city(message: Message, state: FSMContext, city: str, lat: float | None, lon: float | None) -> None:
+    await set_user_location(message.from_user.id, city, lat, lon)
+    await state.set_state(BotStates.menu)
+    await message.answer(
+        f"📍 Город: {city}\nТеперь подбираю образы по реальной погоде!",
+        reply_markup=menu_keyboard(),
+    )
+    from bot.routers.outfits import resume_after_city
+    await resume_after_city(message, state, user_id=message.from_user.id)
 
 
 @router.message(BotStates.setting_city, F.location)
@@ -77,46 +168,57 @@ async def handle_location(message: Message, state: FSMContext) -> None:
     lat = message.location.latitude
     lon = message.location.longitude
 
-    from services.weather_service import get_current_temperature, reverse_geocode, temperature_to_season
+    from services.weather_service import get_current_temperature, reverse_geocode
     city_name = await reverse_geocode(lat, lon)
-
     await set_user_location(message.from_user.id, city_name, lat, lon)
     await state.set_state(BotStates.menu)
 
     temp = await get_current_temperature(lat, lon)
     temp_text = f" ({round(temp)}°C)" if temp is not None else ""
-
     await message.answer(
         f"📍 Локация: {city_name}{temp_text}\n"
         "Теперь подбираю образы по реальной погоде!",
         reply_markup=menu_keyboard(),
     )
+    from bot.routers.outfits import resume_after_city
+    await resume_after_city(message, state, user_id=message.from_user.id)
 
 
 @router.message(BotStates.setting_city, F.text)
 async def handle_city_text(message: Message, state: FSMContext) -> None:
-    if message.text == "⬅️ Пропустить (Москва)":
+    if await leave_navigation_text(message, state):
+        return
+    raw = (message.text or "").strip()
+    if raw in {"Пропустить (Москва)", "⬅️ Пропустить (Москва)"}:
         city = "Москва"
+        coords = CITY_COORDS.get("москва")
     else:
-        city = message.text.strip()
+        city = raw
+        coords = CITY_COORDS.get(city.lower().replace("ё", "е"))
+    if not city:
+        await message.answer("Напиши название города или нажми «Пропустить (Москва)».")
+        return
+    lat, lon = coords if coords else (None, None)
+    await _finish_city(message, state, city, lat, lon)
 
-    from services.weather_service import CITY_COORDS
-    coords = CITY_COORDS.get(city.lower())
-    if coords:
-        await set_user_location(message.from_user.id, city, coords[0], coords[1])
-    else:
-        await set_user_location(message.from_user.id, city)
 
+@router.callback_query(F.data == "city:skip")
+async def skip_city(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.from_user:
+        return
+    lat, lon = CITY_COORDS["москва"]
+    await set_user_location(callback.from_user.id, "Москва", lat, lon)
     await state.set_state(BotStates.menu)
-    await message.answer(
-        f"📍 Город: {city}\nТеперь подбираю образы по реальной погоде!",
+    await callback.message.answer(
+        "📍 Город: Москва\nТеперь подбираю образы по погоде Москвы.",
         reply_markup=menu_keyboard(),
     )
-
-
-@router.message(F.text == "⚙️ Ещё")
-async def show_more_menu(message: Message, state: FSMContext) -> None:
-    await message.answer("Дополнительные функции:", reply_markup=more_menu_keyboard())
+    from bot.routers.outfits import resume_after_city
+    await resume_after_city(callback.message, state, user_id=callback.from_user.id)
 
 
 @router.message(Command("menu", ignore_mention=True), StateFilter("*"))

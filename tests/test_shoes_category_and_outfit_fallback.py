@@ -160,6 +160,9 @@ class OutfitReplyTests(unittest.IsolatedAsyncioTestCase):
         ), patch(
             "bot.routers.outfits.safe_answer_photo",
             new=AsyncMock(),
+        ), patch(
+            "bot.routers.outfits.increment_outfit_count",
+            new=AsyncMock(),
         ):
             await _generate_and_show_multi_outfits(
                 message=message,
