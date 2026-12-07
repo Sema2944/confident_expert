@@ -32,22 +32,41 @@ def prepare_photo_for_api(photo_bytes: bytes) -> str:
 
 
 _MANNEQUIN_FRAME = (
-    "the two mannequins fill the frame: full body from head to base, large, "
-    "about 90% of image height, minimal empty margins, mannequins close together"
+    "one mannequin, one figure, not two, not a pair: "
+    "the single mannequin fills the frame, full body from head to base, large, "
+    "about 90% of image height, minimal empty margins"
 )
 
 
-def _build_mannequin_prompt(description: str) -> str:
+def _figure_line(gender: str | None) -> str:
+    """Посадка фигуры. Без выбранного пола не подставляем женский силуэт."""
+    if gender == "male":
+        return (
+            "Male figure with a masculine build and masculine fit. "
+            "No dress, no skirt, no feminine silhouette."
+        )
+    if gender == "female":
+        return "Female figure with a feminine build and feminine fit."
     return (
-        "Professional fashion photography of TWO faceless white fabric-covered mannequins "
-        "standing side by side on a clean white studio background.\n"
-        "LEFT mannequin: FRONT view, facing camera directly.\n"
-        "RIGHT mannequin: 3/4 SIDE view, turned slightly to the right.\n\n"
-        "Both mannequins wear the EXACT SAME outfit:\n"
+        "Neutral figure. Do not assume a feminine silhouette, a dress, or a skirt "
+        "unless the outfit itself is a dress."
+    )
+
+
+def _build_mannequin_prompt(description: str, gender: str | None = None) -> str:
+    figure = _figure_line(gender)
+    return (
+        "Professional fashion photography of ONE faceless white fabric-covered mannequin, "
+        "one figure, not two, not a pair, standing alone, front view, facing the camera, "
+        "on a clean white studio background.\n"
+        f"{figure}\n"
+        "The mannequin wears this outfit:\n"
         f"{description}\n\n"
         "Requirements:\n"
-        "- Smooth egg-shaped heads, no face features\n"
-        "- Metal circular base plates visible under each mannequin\n"
+        "- One mannequin only, one figure, not two, not a pair, no second figure beside it\n"
+        "- Front view only\n"
+        "- Smooth egg-shaped head, no face features\n"
+        "- Metal circular base plate visible under the mannequin\n"
         "- Natural fabric draping, realistic textures and colors\n"
         f"- {_MANNEQUIN_FRAME}\n"
         "- Soft diffused studio lighting, gentle shadows\n"
@@ -56,12 +75,15 @@ def _build_mannequin_prompt(description: str) -> str:
     )
 
 
-def _build_edit_prompt(description: str, categories: list[str]) -> str:
+def _build_edit_prompt(description: str, categories: list[str], gender: str | None = None) -> str:
     listed = ", ".join(categories) if categories else "garments"
+    figure = _figure_line(gender)
     prompt = (
         f"The reference images show the exact garments (category: {listed}). "
-        "Dress two identical white faceless mannequins (front view and 3/4 view, side by side) "
-        "in exactly these garments. Copy the exact color, shade, saturation, brightness, "
+        "Dress one white faceless mannequin, one figure, not two, not a pair, "
+        "front view only, in exactly these garments. "
+        f"{figure} "
+        "Copy the exact color, shade, saturation, brightness, "
         "fabric texture and details from the reference photos; do not change colors. "
         "Clean white background, soft studio light, catalog photo. "
         f"{_MANNEQUIN_FRAME}."
@@ -441,6 +463,7 @@ async def generate_mannequin_image(
     description: str,
     is_premium: bool = False,
     references: list[tuple[str, bytes]] | None = None,
+    gender: str | None = None,
 ) -> bytes | None:
     """Шаг 2: сначала images/edits по фото, иначе текстовая генерация по vision-описанию.
 
@@ -454,7 +477,7 @@ async def generate_mannequin_image(
     kind = (settings.image_model or "").lower()
     if refs and settings.image_use_references and _model_uses_reference_edits(kind):
         edited = await _edit_with_openai(
-            _build_edit_prompt(description, [category for category, _photo in refs]),
+            _build_edit_prompt(description, [category for category, _photo in refs], gender),
             [photo for _category, photo in refs],
         )
         if edited:
@@ -467,7 +490,7 @@ async def generate_mannequin_image(
         logger.info("mannequin vision description is empty, skipping generations")
         return None
 
-    prompt = _build_mannequin_prompt(description)
+    prompt = _build_mannequin_prompt(description, gender)
     if is_premium:
         result = await _generate_with_openai(prompt)
         if result:
