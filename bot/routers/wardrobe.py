@@ -27,6 +27,7 @@ from bot.storage import (
     add_item,
     add_item_to_capsule,
     delete_capsule,
+    clear_user_items,
     delete_item_by_id,
     get_capsule_by_id,
     get_capsule_items,
@@ -49,6 +50,7 @@ from services.ai_analyze_service import AIAnalyzeService, analysis_to_metadata, 
 from services.wardrobe_sections import (
     DEFAULT_ITEM_NAME,
     PLACE_SECTIONS,
+    WARDROBE_FILTERS,
     album_message,
     item_display_name,
     placed_message,
@@ -411,7 +413,7 @@ _CAT_SHORT = {
     "top": "Верх", "bottom": "Низ", "outerwear": "Верхняя",
     "shoes": "Обувь", "accessories": "Аксессуары", "onepiece": "Цельный",
 }
-_WARDROBE_PAGE_SIZE = 5
+_WARDROBE_PAGE_SIZE = 12
 
 
 def _wardrobe_categories_keyboard(cat_counts: dict[str, int]) -> InlineKeyboardMarkup:
@@ -492,88 +494,210 @@ def _item_detail_keyboard(item_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-async def _render_wardrobe_overview(message: Message, user_id: int) -> None:
-    """Показать статистику гардероба + кнопки категорий (без фото)."""
-    items = await get_items(user_id)
-    if not items:
-        await message.answer("Гардероб пока пуст. Нажмите '📸 Добавить вещь' и добавьте вещи.")
+def _board_code(category: str | None) -> str:
+    return category or "all"
+
+
+def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
+    """Стереть фото и вырезку. Ошибка S3 не должна срывать ответ пользователю."""
+    try:
+        from services.s3_storage_service import s3_service
+    except Exception:
+        logging.exception("S3 service import failed")
         return
-
-    stats = await get_wardrobe_stats(user_id)
-    total = stats["total_items"]
-    w = "вещь" if total % 10 == 1 and total % 100 != 11 else (
-        "вещи" if 2 <= total % 10 <= 4 and not 12 <= total % 100 <= 14 else "вещей"
-    )
-
-    lines = [f"👗 Твой гардероб ({total} {w})", ""]
-
-    cat_counts: dict[str, int] = {}
-    if stats["categories"]:
-        for cat, info in stats["categories"].items():
-            cnt = info["count"]
-            cat_counts[cat] = cnt
-            emoji = _CAT_EMOJI.get(cat, "📦")
-            label = _CAT_SHORT.get(cat, cat)
-            lines.append(f"{emoji} {label}: {cnt} шт.")
-
-    lines.append("")
-    lines.append("Выбери категорию чтобы посмотреть вещи:")
-
-    await message.answer(
-        "\n".join(lines),
-        reply_markup=_wardrobe_categories_keyboard(cat_counts),
-    )
+    for item_id in item_ids:
+        try:
+            s3_service.delete_photo(user_id, int(item_id))
+        except Exception:
+            logging.exception("S3 delete photo failed item=%s", item_id)
+        try:
+            s3_service.delete_cutout(user_id, int(item_id))
+        except Exception:
+            logging.exception("S3 delete cutout failed item=%s", item_id)
 
 
-async def _render_wardrobe_page(message: Message, user_id: int, category: str | None, page: int) -> None:
-    """Показать страницу вещей (текст, без фото)."""
-    items = await get_items(user_id)
-    if category:
-        items = [i for i in items if i.get("category") == category]
+def _tile_photo(user_id: int, item_id: int) -> bytes | None:
+    try:
+        from services.s3_storage_service import s3_service
+        if not s3_service.enabled:
+            return None
+        return s3_service.get_photo(user_id, item_id)
+    except Exception:
+        logging.exception("Wardrobe tile photo failed item=%s", item_id)
+        return None
 
-    total = len(items)
-    if not items:
-        label = CATEGORY_LABELS_RU.get(category, category) if category else "Все вещи"
-        await message.answer(f"{label}: пусто")
-        return
 
-    total_pages = (total + _WARDROBE_PAGE_SIZE - 1) // _WARDROBE_PAGE_SIZE
-    start = page * _WARDROBE_PAGE_SIZE
-    page_items = items[start:start + _WARDROBE_PAGE_SIZE]
-
-    if category:
-        emoji = _CAT_EMOJI.get(category, "📦")
-        label = CATEGORY_LABELS_RU.get(category, category)
-        header = f"{emoji} {label} ({total} вещей) — стр. {page + 1}/{total_pages}"
-    else:
-        header = f"📊 Все вещи ({total}) — стр. {page + 1}/{total_pages}"
-
-    lines = [header, ""]
-    for i, item in enumerate(page_items, start=start + 1):
-        item_id = item.get("id")
-        line = _item_line(i, item)
-        lines.append(line)
-        # Add inline button to view item detail
-        lines.append(f"   → /item_{item_id}")
-
-    # Item buttons for quick access
-    item_buttons: list[list[InlineKeyboardButton]] = []
-    for item in page_items:
+def wardrobe_board_keyboard(
+    *,
+    category: str | None,
+    page: int,
+    page_count: int,
+    page_items: list[dict],
+    selecting: bool,
+    selected_ids: set[int],
+) -> InlineKeyboardMarkup:
+    """Разделы, номера, листание, выбор и очистка. Все callback имеют обработчик."""
+    code = _board_code(category)
+    filters = [
+        InlineKeyboardButton(
+            text=label if code != key else f"• {label}",
+            callback_data=f"wboard:{key}:0",
+        )
+        for key, label in WARDROBE_FILTERS
+    ]
+    rows: list[list[InlineKeyboardButton]] = [filters[:4], filters[4:]]
+    number_row: list[InlineKeyboardButton] = []
+    for offset, item in enumerate(page_items, start=1):
+        number = page * _WARDROBE_PAGE_SIZE + offset
         item_id = int(item["id"])
-        title = _item_title(item)
-        item_buttons.append([
-            InlineKeyboardButton(
-                text=f"📋 {title[:30]}",
+        if selecting:
+            mark = "✅ " if item_id in selected_ids else ""
+            button = InlineKeyboardButton(
+                text=f"{mark}{number}",
+                callback_data=f"wsel:toggle:{item_id}",
+            )
+        else:
+            button = InlineKeyboardButton(
+                text=str(number),
                 callback_data=f"wardrobe:item:{item_id}",
             )
+        number_row.append(button)
+        if len(number_row) == 4:
+            rows.append(number_row)
+            number_row = []
+    if number_row:
+        rows.append(number_row)
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="Назад", callback_data=f"wboard:{code}:{page - 1}"))
+    if page < page_count - 1:
+        nav.append(InlineKeyboardButton(text="Дальше", callback_data=f"wboard:{code}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    if selecting:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"Удалить выбранные ({len(selected_ids)})",
+                callback_data="wsel:ask",
+            )
         ])
+        rows.append([InlineKeyboardButton(text="Отмена", callback_data="wsel:cancel")])
+    else:
+        rows.append([
+            InlineKeyboardButton(text="Выбрать несколько", callback_data=f"wsel:start:{code}:{page}")
+        ])
+    rows.append([InlineKeyboardButton(text="Очистить весь гардероб", callback_data="wclear:ask")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-    nav_kb = _wardrobe_page_keyboard(category, page, total)
-    # Merge item buttons + nav buttons
-    all_buttons = item_buttons + nav_kb.inline_keyboard
-    kb = InlineKeyboardMarkup(inline_keyboard=all_buttons)
 
-    await message.answer("\n".join(lines), reply_markup=kb)
+def _board_caption(page_items: list[dict], page: int) -> str:
+    lines = []
+    for offset, item in enumerate(page_items, start=1):
+        number = page * _WARDROBE_PAGE_SIZE + offset
+        lines.append(f"{number}. {_item_title(item)}")
+    return "\n".join(lines)
+
+
+async def _selected_ids(state: FSMContext | None) -> set[int]:
+    if state is None:
+        return set()
+    data = await state.get_data()
+    return {int(item_id) for item_id in (data.get("pending_selection") or [])}
+
+
+async def _show_wardrobe_board(
+    message: Message,
+    user_id: int,
+    category: str | None,
+    page: int,
+    state: FSMContext | None = None,
+    *,
+    selecting: bool = False,
+) -> None:
+    items = await get_items(user_id)
+    if category:
+        items = [item for item in items if item.get("category") == category]
+    if not items and not category:
+        await message.answer(
+            "Гардероб пуст.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Добавить вещь", callback_data="action:upload")],
+            ]),
+        )
+        return
+    if not items:
+        await message.answer(
+            f"{section_name(category)}: пусто",
+            reply_markup=wardrobe_board_keyboard(
+                category=category,
+                page=0,
+                page_count=1,
+                page_items=[],
+                selecting=False,
+                selected_ids=set(),
+            ),
+        )
+        return
+
+    page_count = max(1, (len(items) + _WARDROBE_PAGE_SIZE - 1) // _WARDROBE_PAGE_SIZE)
+    page = min(max(page, 0), page_count - 1)
+    start = page * _WARDROBE_PAGE_SIZE
+    page_items = items[start:start + _WARDROBE_PAGE_SIZE]
+    selected = await _selected_ids(state) if selecting else set()
+    if state is not None:
+        await state.update_data(pending_board_view={"category": _board_code(category), "page": page})
+        if not selecting:
+            await state.update_data(pending_selection=None)
+    caption = _board_caption(page_items, page)
+    keyboard = wardrobe_board_keyboard(
+        category=category,
+        page=page,
+        page_count=page_count,
+        page_items=page_items,
+        selecting=selecting,
+        selected_ids=selected,
+    )
+    tiles = [
+        (page * _WARDROBE_PAGE_SIZE + offset, _tile_photo(user_id, int(item["id"])))
+        for offset, item in enumerate(page_items, start=1)
+    ]
+    try:
+        from services.wardrobe_board import render_numbered_collage
+
+        photo = render_numbered_collage(tiles)
+        await safe_answer_photo(
+            message,
+            photo=BufferedInputFile(photo, filename="wardrobe.jpg"),
+            caption=caption,
+            reply_markup=keyboard,
+        )
+    except Exception:
+        logging.exception("Wardrobe collage failed, sending the list")
+        await message.answer(caption, reply_markup=keyboard)
+
+
+async def _render_wardrobe_overview(message: Message, user_id: int, state: FSMContext | None = None) -> None:
+    """Коллаж всего гардероба. Пустой шкаф — текст и кнопка, без картинки."""
+    await _show_wardrobe_board(message, user_id, None, 0, state, selecting=False)
+
+
+async def _render_wardrobe_page(
+    message: Message,
+    user_id: int,
+    category: str | None,
+    page: int,
+    state: FSMContext | None = None,
+) -> None:
+    await _show_wardrobe_board(message, user_id, category, page, state, selecting=False)
+
+
+async def _current_board(state: FSMContext) -> tuple[str | None, int]:
+    data = await state.get_data()
+    view = data.get("pending_board_view") or {}
+    code = str(view.get("category") or "all")
+    page = int(view.get("page") or 0)
+    category = None if code == "all" else code
+    return category, page
 
 
 @router.message(F.photo, StateFilter(None, BotStates.menu, BotStates.setting_city))
@@ -1381,13 +1505,7 @@ async def delete_wardrobe_item(callback: CallbackQuery, state: FSMContext) -> No
         await callback.message.answer("Не нашла эту вещь. Обновите гардероб и попробуйте снова.")
         return
     await callback.message.answer("Удалила вещь из гардероба.")
-    try:
-        from services.s3_storage_service import s3_service
-        if s3_service.enabled:
-            s3_service.delete_photo(callback.from_user.id, item_id)
-            s3_service.delete_cutout(callback.from_user.id, item_id)
-    except Exception:
-        logging.exception("S3 delete failed")
+    _purge_stored_photos(callback.from_user.id, [item_id])
     items_left = await get_items(callback.from_user.id)
     if not items_left:
         await state.set_state(BotStates.menu)
@@ -1624,6 +1742,143 @@ async def continue_upload_handler(callback: CallbackQuery, state: FSMContext) ->
         "Хорошо! Добавь следующую вещь.",
         reply_markup=photo_upload_keyboard(),
     )
+
+
+# ── Гардероб: коллаж, листание, выбор, очистка ────────────────
+
+
+@router.callback_query(F.data.startswith("wboard:"))
+async def wardrobe_board_page(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    _prefix, code, page_text = callback.data.split(":", 2)
+    category = None if code == "all" else code
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, int(page_text), state,
+    )
+
+
+@router.callback_query(F.data.startswith("wsel:start:"))
+async def wardrobe_select_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    _name, _action, code, page_text = callback.data.split(":", 3)
+    await state.update_data(pending_selection=[])
+    category = None if code == "all" else code
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, int(page_text), state, selecting=True,
+    )
+
+
+@router.callback_query(F.data.startswith("wsel:toggle:"))
+async def wardrobe_select_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message or not callback.data:
+        return
+    item_id = int(callback.data.rsplit(":", 1)[-1])
+    selected = await _selected_ids(state)
+    if item_id in selected:
+        selected.remove(item_id)
+    else:
+        selected.add(item_id)
+    await state.update_data(pending_selection=sorted(selected))
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, page, state, selecting=True,
+    )
+
+
+@router.callback_query(F.data == "wsel:cancel")
+async def wardrobe_select_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    await state.update_data(pending_selection=None)
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
+
+
+@router.callback_query(F.data == "wsel:ask")
+async def wardrobe_select_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    selected = await _selected_ids(state)
+    if not selected:
+        await callback.message.answer("Сначала отметь номера.")
+        return
+    await callback.message.answer(
+        f"Удалить {len(selected)} вещей?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да", callback_data="wsel:yes"),
+            InlineKeyboardButton(text="Нет", callback_data="wsel:no"),
+        ]]),
+    )
+
+
+@router.callback_query(F.data == "wsel:no")
+async def wardrobe_select_keep(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(
+        callback.message, callback.from_user.id, category, page, state, selecting=True,
+    )
+
+
+@router.callback_query(F.data == "wsel:yes")
+async def wardrobe_select_delete(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    selected = sorted(await _selected_ids(state))
+    removed: list[int] = []
+    for item_id in selected:
+        if await delete_item_by_id(user_id=callback.from_user.id, item_id=item_id):
+            removed.append(item_id)
+    _purge_stored_photos(callback.from_user.id, removed)
+    await state.update_data(pending_selection=None)
+    await callback.message.answer(f"Удалила {len(removed)}.")
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
+
+
+@router.callback_query(F.data == "wclear:ask")
+async def wardrobe_clear_ask(callback: CallbackQuery) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    total = len(await get_items(callback.from_user.id))
+    await callback.message.answer(
+        f"Удалить все {total} вещей?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да", callback_data="wclear:yes"),
+            InlineKeyboardButton(text="Нет", callback_data="wclear:no"),
+        ]]),
+    )
+
+
+@router.callback_query(F.data == "wclear:no")
+async def wardrobe_clear_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    category, page = await _current_board(state)
+    await _show_wardrobe_board(callback.message, callback.from_user.id, category, page, state)
+
+
+@router.callback_query(F.data == "wclear:yes")
+async def wardrobe_clear_yes(callback: CallbackQuery, state: FSMContext) -> None:
+    await _safe_answer(callback)
+    if not callback.message:
+        return
+    removed = await clear_user_items(callback.from_user.id)
+    _purge_stored_photos(callback.from_user.id, removed)
+    await state.update_data(pending_selection=None)
+    await _render_wardrobe_overview(callback.message, callback.from_user.id, state)
 
 
 # ── Гардероб: навигация по категориям и пагинация ────────────────

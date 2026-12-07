@@ -1022,12 +1022,19 @@ async def update_item_price(user_id: int, item_id: int, price: int) -> bool:
             return db.rowcount > 0
 
 
-async def clear_user_items(user_id: int) -> None:
+async def clear_user_items(user_id: int) -> list[int]:
+    """Удаляет строки гардероба и возвращает id, чтобы вызывающий стёр файлы."""
     async with _connect() as db:
+        rows = await db.fetch(
+            f"SELECT id FROM wardrobe_items WHERE user_id = {_ph(1)}",
+            (user_id,),
+        )
+        ids = [int(row["id"]) for row in rows]
         await db.execute(
             f"DELETE FROM wardrobe_items WHERE user_id = {_ph(1)}", (user_id,),
         )
         await db.commit()
+    return ids
 
 
 # ─── User Profiles / Location ───────────────────────────────────
