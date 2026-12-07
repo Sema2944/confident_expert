@@ -431,7 +431,7 @@ def _build_why_text(
         parts.append(issue)
     if not parts:
         label = OCCASION_TITLES.get(occasion_code, "образ")
-        parts.append(f"Это {label.lower()}, собранный из ваших вещей.")
+        parts.append(f"Это {label.lower()}, собранный из твоих вещей.")
     return "\n\n".join(parts)
 
 

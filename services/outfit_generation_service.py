@@ -6,6 +6,13 @@ from pathlib import Path
 from config.categories import category_from_item_type, normalize_category
 from config.settings import settings
 from services.ai_http import ai_async_client
+from services.outfit_text_check import (
+    WINTER_LAYER_NOTE,
+    is_cold_weak_piece,
+    neutral_outfit_text,
+    text_matches_items,
+    uses_formal_address,
+)
 from services.stylist_rules import (
     explain_score,
     llm_top_k,
@@ -37,6 +44,7 @@ class OutfitResult:
     low_score: bool = False
     candidate_id: int | None = None
     garments: list[dict] = field(default_factory=list)
+    pieces: list[dict] = field(default_factory=list)
 
 
 # --- Фильтрация по occasion ---
@@ -361,6 +369,39 @@ def _apply_recent_penalty(grouped: dict[str, list[dict]], recently_used: set[str
 
 _REPEAT_PENALTY = 7.0
 _REPEAT_PENALTY_MAIN = 15.0
+
+
+def _outfit_text_ok(text: str, pieces: list[dict]) -> bool:
+    return text_matches_items(text, pieces) and not uses_formal_address(text)
+
+
+def _needs_winter_layer(pieces: list[dict]) -> bool:
+    if any(effective_category(item) == "outerwear" for item in pieces):
+        return False
+    return any(
+        effective_category(item) in {"top", "onepiece"} and is_cold_weak_piece(item) for item in pieces
+    )
+
+
+def _drop_cold_weak_pieces(grouped: dict[str, list[dict]], keep: dict | None) -> None:
+    """Зима и офис: майки и летние вещи не идут основой, если есть чем заменить. Выбранную базу не трогаем."""
+    keep_id = keep.get("id") if keep else None
+
+    def _stays(item: dict) -> bool:
+        return not is_cold_weak_piece(item) or (keep_id is not None and item.get("id") == keep_id)
+
+    tops = grouped.get("top") or []
+    has_warm_top = any(not is_cold_weak_piece(item) for item in tops)
+    if has_warm_top:
+        grouped["top"] = [item for item in tops if _stays(item)]
+    dresses = grouped.get("onepiece") or []
+    has_warm_dress = any(not is_cold_weak_piece(item) for item in dresses)
+    if dresses and (has_warm_dress or (has_warm_top and grouped.get("bottom"))):
+        kept = [item for item in dresses if _stays(item)]
+        if kept:
+            grouped["onepiece"] = kept
+        else:
+            grouped.pop("onepiece", None)
 
 
 def _head(items: list[dict], limit: int) -> list[dict]:
@@ -726,6 +767,8 @@ class OutfitService:
             category = effective_category(item)
             if category:
                 grouped.setdefault(category, []).append(item)
+        if season == "winter" and occasion in _OFFICE_OCCASIONS:
+            _drop_cold_weak_pieces(grouped, keep=None if base_is_auto else base_item)
         combo_item = None if base_is_auto else base_item
         base_category = effective_category(combo_item) if combo_item else None
         by_core: dict[frozenset[str], tuple] = {}
@@ -793,6 +836,7 @@ class OutfitService:
                 issues=list(scored.issues),
                 low_score=low,
                 garments=garments,
+                pieces=chosen,
             )
             fresh = 0 if _core_is_excluded(core, exclude_file_ids) else 1
             by_core[core] = (scored, result, chosen, fresh)
@@ -887,12 +931,6 @@ class OutfitService:
         content = (response.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
         parsed = json.loads(content)
         by_id = {outfit.candidate_id: outfit for outfit in numbered}
-        allowed_files = {
-            file_id
-            for outfit in numbered
-            for file_ids in outfit.items.values()
-            for file_id in file_ids
-        }
         selected: list[OutfitResult] = []
         seen: set[int] = set()
         for row in parsed.get("outfits") or []:
@@ -907,21 +945,33 @@ class OutfitService:
                 continue
             raw_ids = row.get("item_ids")
             if isinstance(raw_ids, list) and raw_ids:
-                if any(str(item_id) not in allowed_files and item_id not in allowed_files for item_id in raw_ids):
+                own_files = {file_id for file_ids in outfit.items.values() for file_id in file_ids}
+                if any(str(item_id) not in own_files for item_id in raw_ids):
                     continue
             seen.add(candidate_id)
-            why = str(row.get("why_ru") or outfit.why or "").strip()
+            rule_why = outfit.why
+            why = str(row.get("why_ru") or "").strip()
             tip = str(row.get("styling_tip_ru") or "").strip()
             title = str(row.get("title_ru") or "").strip()
-            text = why or outfit.why
-            if title:
-                text = f"{title}\n{text}".strip()
+            head = f"{title}\n{why}".strip()
+            if head and not _outfit_text_ok(head, outfit.pieces):
+                logging.warning(
+                    "stylist text rejected candidate=%s reason=foreign_items_or_formal", candidate_id
+                )
+                text = neutral_outfit_text(outfit.pieces, rule_why)
+                why = rule_why
+                tip = ""
+            else:
+                text = head or rule_why
+                why = why or rule_why
+            if tip and not _outfit_text_ok(tip, outfit.pieces):
+                tip = ""
             if tip:
                 text = f"{text}\n\n{tip}".strip()
             if outfit.low_score:
                 text = f"Сочетание слабее обычного.\n{text}"
             outfit.description = text
-            outfit.why = why or outfit.why
+            outfit.why = why
             outfit.styling_tip = tip
             selected.append(outfit)
             if len(selected) >= count:
@@ -946,13 +996,18 @@ class OutfitService:
     ) -> list[OutfitResult]:
         if not pool:
             return []
+        chosen = pool[:count]
         try:
             picked = await self._select_outfits_with_stylist(pool, occasion, season, count)
             if picked:
-                return picked[:count]
+                chosen = picked[:count]
         except Exception:
             logging.exception("Stylist selection failed, using scored outfits")
-        return pool[:count]
+        if season == "winter":
+            for outfit in chosen:
+                if _needs_winter_layer(outfit.pieces) and WINTER_LAYER_NOTE not in outfit.description:
+                    outfit.description = f"{outfit.description}\n\n{WINTER_LAYER_NOTE}".strip()
+        return chosen
 
     async def generate_outfits_around_base(
         self,
@@ -993,7 +1048,15 @@ class OutfitService:
         best_item = None
         best_key: tuple[float, int] | None = None
         context = occasion or "casual"
-        for item in items:
+        candidates = list(items)
+        if season == "winter" and occasion in _OFFICE_OCCASIONS:
+            warm = [
+                item for item in candidates
+                if effective_category(item) in priority and not is_cold_weak_piece(item)
+            ]
+            if warm:
+                candidates = warm
+        for item in candidates:
             if is_shoe_item(item):
                 continue
             if occasion in _OFFICE_OCCASIONS and is_office_forbidden_bottom(item):
