@@ -34,6 +34,17 @@ class GenderFitTests(unittest.TestCase):
         self.assertFalse(item_fits_viewer(_piece(4, "top", "blouse", type="shirt", gender_hint="female"), "male"))
         self.assertTrue(item_fits_viewer(_piece(5, "top", "shirt", type="shirt", gender_hint="male"), "male"))
 
+    def test_male_keeps_dress_shirt_and_dress_shoes(self) -> None:
+        shirt = _piece(1, "top", "ws", type="shirt", display_name="White dress shirt")
+        shoes = _piece(2, "shoes", "bs", type="shoes", display_name="Black dress shoes")
+        self.assertTrue(item_fits_viewer(shirt, "male"))
+        self.assertTrue(item_fits_viewer(shoes, "male"))
+        self.assertFalse(item_fits_viewer(_piece(3, "onepiece", "bd", type="dress", display_name="Black dress"), "male"))
+        self.assertFalse(item_fits_viewer(_piece(4, "onepiece", "pl", type="onepiece", display_name="платье"), "male"))
+        self.assertFalse(item_fits_viewer(_piece(5, "bottom", "sk", type="bottom", display_name="юбка"), "male"))
+        named = _piece(6, "onepiece", "md", type="dress", display_name="Black dress", gender_hint="male")
+        self.assertTrue(item_fits_viewer(named, "male"))
+
     def test_female_skips_explicit_male_pieces(self) -> None:
         self.assertFalse(item_fits_viewer(_piece(1, "accessory", "tie", type="tie", display_name="Галстук"), "female"))
         self.assertFalse(item_fits_viewer(_piece(2, "top", "shirt", type="shirt", gender_hint="male"), "female"))
