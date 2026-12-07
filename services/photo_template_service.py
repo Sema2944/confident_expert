@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+COLLAGE_SIGNATURE = "@shkaf_rabotaet · AI-стилист"
+
 # Подписи слотов на русском для коллажа
 _SLOT_LABELS: dict[str, str] = {
     "top": "верх",
@@ -162,7 +164,7 @@ class PhotoTemplateService:
         draw.rectangle([lx, 84, lx + line_w, 86], fill=(200, 168, 130))
 
         # Footer
-        footer_text = "@shkaf_rabotaet · AI-стилист"
+        footer_text = COLLAGE_SIGNATURE
         try:
             bbox = draw.textbbox((0, 0), footer_text, font=font_footer)
             fw = bbox[2] - bbox[0]

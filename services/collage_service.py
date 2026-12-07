@@ -7,13 +7,14 @@ import random
 from PIL import Image, ImageDraw, ImageFilter
 
 from services.font_loader import load_font
+from services.photo_template_service import COLLAGE_SIGNATURE
 
 CANVAS_W = 1080
 CANVAS_H = 1350
 BG = (245, 243, 240)  # #F5F3F0
 TITLE_COLOR = (122, 31, 43)  # #7A1F2B
 FOOTER_COLOR = (170, 164, 158)  # #AAA49E
-FOOTER = "@wardrobe_24_bot"
+FOOTER = COLLAGE_SIGNATURE
 _MAX_UPSCALE = 1.6
 _LAYOUT_SEED = 7
 
