@@ -287,6 +287,166 @@ class MaxItemCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback["attachments"], [keyboard])
 
 
+class MaxBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev = storage._STORAGE_PATH
+        storage._STORAGE_PATH = Path(self._tmpdir.name) / "wardrobe.sqlite3"
+        await init_storage()
+        self.user_id = 5104
+
+    async def asyncTearDown(self) -> None:
+        storage._STORAGE_PATH = self._prev
+        self._tmpdir.cleanup()
+
+    def _labels(self, keyboard) -> list[str]:
+        labels = []
+        for row in keyboard.payload.buttons:
+            for button in row:
+                labels.append(button.text)
+        return labels
+
+    async def test_empty_wardrobe_is_text_with_add_button(self) -> None:
+        event = _max_event("action:wardrobe", self.user_id)
+        with patch("services.wardrobe_board.render_numbered_collage") as render:
+            await cb_wardrobe(event, _Context())
+        render.assert_not_called()
+        sent = event.bot.send_message.await_args.kwargs
+        self.assertEqual(sent["text"], "Гардероб пуст.")
+        self.assertEqual(_payloads(sent["attachments"][0]), ["action:upload"])
+        self.assertEqual(self._labels(sent["attachments"][0]), ["Добавить вещь"])
+
+    async def test_collage_uses_tile_bytes_and_image_helper(self) -> None:
+        await add_item(
+            user_id=self.user_id, category="top", telegram_file_id="shirt", display_name="Синяя рубашка",
+        )
+        photo = _jpeg()
+        seen: dict = {}
+
+        from services.wardrobe_board import render_numbered_collage as real_render
+
+        def spy(tiles):
+            seen["tiles"] = list(tiles)
+            return real_render(tiles)
+
+        event = _max_event("action:wardrobe", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=photo), patch(
+            "services.wardrobe_board.render_numbered_collage", side_effect=spy,
+        ):
+            await cb_wardrobe(event, _Context())
+        self.assertEqual(seen["tiles"], [(1, photo)])
+        sent = event.bot.send_message.await_args.kwargs
+        self.assertIsInstance(sent["attachments"][0], InputMediaBuffer)
+        self.assertTrue(sent["attachments"][0].buffer.startswith(b"\xff\xd8"))
+        self.assertIn("1. Синяя рубашка", sent["text"])
+
+    async def test_image_send_failure_falls_back_to_text(self) -> None:
+        await add_item(
+            user_id=self.user_id, category="top", telegram_file_id="shirt", display_name="Синяя рубашка",
+        )
+        event = _max_event("action:wardrobe", self.user_id)
+        event.bot.send_message.side_effect = [RuntimeError("attachment.not.ready"), None]
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=_jpeg()):
+            await cb_wardrobe(event, _Context())
+        fallback = event.bot.send_message.await_args.kwargs
+        self.assertIn("Синяя рубашка", fallback["text"])
+        self.assertNotIsInstance(fallback["attachments"][0], InputMediaBuffer)
+
+    async def test_pages_keep_running_numbers(self) -> None:
+        for index in range(13):
+            await add_item(
+                user_id=self.user_id,
+                category="top",
+                telegram_file_id=f"f-{index}",
+                display_name=f"Вещь {index + 1}",
+            )
+        context = _Context()
+        first = _max_event("wboard:all:0", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_wardrobe_filter(first, context)
+        sent = first.bot.send_message.await_args.kwargs
+        self.assertIn("1. Вещь 1", sent["text"])
+        self.assertIn("12. Вещь 12", sent["text"])
+        self.assertNotIn("13. Вещь 13", sent["text"])
+        self.assertIn("wboard:all:1", _payloads(sent["attachments"][1]))
+        self.assertIn("Дальше", self._labels(sent["attachments"][1]))
+
+        second = _max_event("wboard:all:1", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_wardrobe_filter(second, context)
+        sent = second.bot.send_message.await_args.kwargs
+        self.assertIn("13. Вещь 13", sent["text"])
+        self.assertNotIn("1. Вещь 1", sent["text"])
+        self.assertIn("wboard:all:0", _payloads(sent["attachments"][1]))
+        self.assertIn("Назад", self._labels(sent["attachments"][1]))
+        self.assertEqual(context.data["pending_board_view"], {"category": "all", "page": 1})
+
+    async def test_select_keeps_section_page_and_numbers(self) -> None:
+        shoes = []
+        for index in range(13):
+            shoes.append(await add_item(
+                user_id=self.user_id,
+                category="shoes",
+                telegram_file_id=f"shoe-{index}",
+                display_name=f"Обувь {index + 1}",
+            ))
+        await add_item(
+            user_id=self.user_id, category="top", telegram_file_id="top", display_name="Рубашка",
+        )
+        context = _Context()
+        board = _max_event("wboard:shoes:1", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_wardrobe_filter(board, context)
+        self.assertIn("13. Обувь 13", board.bot.send_message.await_args.kwargs["text"])
+        self.assertNotIn("Рубашка", board.bot.send_message.await_args.kwargs["text"])
+
+        start = _max_event("wsel:start:shoes:1", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_select_start(start, context)
+        sent = start.bot.send_message.await_args.kwargs
+        self.assertIn("13. Обувь 13", sent["text"])
+        self.assertNotIn("Рубашка", sent["text"])
+        self.assertIn("13", self._labels(sent["attachments"][1]))
+        self.assertIn(f"wsel:toggle:{shoes[12]}", _payloads(sent["attachments"][1]))
+        self.assertEqual(context.data["pending_board_view"], {"category": "shoes", "page": 1})
+
+        cancel = _max_event("wsel:cancel", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_select_cancel(cancel, context)
+        sent = cancel.bot.send_message.await_args.kwargs
+        self.assertIn("13. Обувь 13", sent["text"])
+        self.assertIn("wsel:start:shoes:1", _payloads(sent["attachments"][1]))
+        self.assertNotIn("wsel:ask", _payloads(sent["attachments"][1]))
+        self.assertEqual(len(await get_items(self.user_id)), 14)
+
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_select_start(_max_event("wsel:start:shoes:1", self.user_id), context)
+            await cb_select_toggle(_max_event(f"wsel:toggle:{shoes[12]}", self.user_id), context)
+        ask = _max_event("wsel:ask", self.user_id)
+        await cb_select_ask(ask, context)
+        self.assertIn("Удалить 1 вещь?", ask.bot.send_message.await_args.kwargs["text"])
+        self.assertEqual(len(await get_items(self.user_id)), 14)
+        no = _max_event("wsel:no", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_select_no(no, context)
+        self.assertEqual(no.answer.await_args.kwargs["new_text"], "Хорошо, не удаляю")
+        self.assertEqual(len(await get_items(self.user_id)), 14)
+        stale = _max_event("wsel:yes", self.user_id)
+        await cb_select_yes(stale, context)
+        self.assertEqual(len(await get_items(self.user_id)), 14)
+
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_select_start(_max_event("wsel:start:shoes:1", self.user_id), context)
+            await cb_select_toggle(_max_event(f"wsel:toggle:{shoes[12]}", self.user_id), context)
+        await cb_select_ask(_max_event("wsel:ask", self.user_id), context)
+        with patch("services.s3_storage_service.s3_service"):
+            await cb_select_yes(_max_event("wsel:yes", self.user_id), context)
+        left = await get_items(self.user_id)
+        self.assertEqual(len(left), 13)
+        self.assertTrue(all(item["id"] != shoes[12] for item in left))
+        self.assertTrue(any(item["display_name"] == "Рубашка" for item in left))
+
+
 class ConfirmOnceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

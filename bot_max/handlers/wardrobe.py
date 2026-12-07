@@ -38,6 +38,7 @@ router = Router()
 
 _FILTER_CODES = {code for code, _label in WARDROBE_FILTERS}
 _PLACE_CODES = {code for code, _label in PLACE_SECTIONS}
+_PAGE_SIZE = 12
 
 
 def _payload_int(value: object) -> int | None:
@@ -145,6 +146,28 @@ def _parse_toggle(payload: str) -> int | None:
     if len(parts) != 3 or parts[0] != "wsel" or parts[1] != "toggle":
         return None
     return _payload_int(parts[2])
+
+
+def _saved_view(data: dict | None) -> tuple[str, int]:
+    view = ((data or {}).get("pending_board_view") or {})
+    code = str(view.get("category") or "all")
+    if code not in _FILTER_CODES:
+        code = "all"
+    page = _payload_int(view.get("page"))
+    return code, 0 if page is None else page
+
+
+def _parse_select_start(payload: str) -> tuple[str | None, int] | None:
+    """None — кривой payload. Код None — старая кнопка без раздела, страница из просмотра."""
+    parts = str(payload or "").split(":")
+    if parts == ["wsel", "start"]:
+        return None, 0
+    if len(parts) != 4 or parts[0] != "wsel" or parts[1] != "start" or parts[2] not in _FILTER_CODES:
+        return None
+    page = _payload_int(parts[3])
+    if page is None:
+        return None
+    return parts[2], page
 
 
 def max_item_card_keyboard(item_id: int):
@@ -323,68 +346,140 @@ def _analysis_from_pending(pending: dict) -> ItemAnalysis:
     )
 
 
-def max_wardrobe_text(items: list[dict]) -> str:
-    """Нумерованный список. Картинку коллажа MAX этим клиентом не прикладывает."""
-    lines = [f"{index}. {_item_title(item)}" for index, item in enumerate(items, start=1)]
+def max_wardrobe_text(items: list[dict], page: int = 0) -> str:
+    lines = []
+    for offset, item in enumerate(items, start=1):
+        number = page * _PAGE_SIZE + offset
+        lines.append(f"{number}. {_item_title(item)}")
     return "\n".join(lines)
 
 
-def max_wardrobe_keyboard(items: list[dict]) -> object:
-    from bot_max.keyboards import _inline_kb
+def _filter_rows():
+    from maxapi.types import CallbackButton
+
+    filters = [
+        CallbackButton(text=label, payload=f"wboard:{code}:0")
+        for code, label in WARDROBE_FILTERS
+    ]
+    return [filters[:4], filters[4:]]
+
+
+def _number_rows(items: list[dict], page: int, selected: set[int] | None):
     from maxapi.types import CallbackButton
 
     rows = []
-    filters = [
-        CallbackButton(text=label, payload=f"wboard:{code}")
-        for code, label in WARDROBE_FILTERS
-    ]
-    rows.append(filters[:4])
-    rows.append(filters[4:])
     number_row = []
-    for index, item in enumerate(items[:12], start=1):
-        number_row.append(CallbackButton(text=str(index), payload=f"witem:{item['id']}"))
+    for offset, item in enumerate(items, start=1):
+        item_id = _payload_int(item.get("id"))
+        if item_id is None:
+            continue
+        number = page * _PAGE_SIZE + offset
+        if selected is None:
+            button = CallbackButton(text=str(number), payload=f"witem:{item_id}")
+        else:
+            mark = "✅ " if item_id in selected else ""
+            button = CallbackButton(text=f"{mark}{number}", payload=f"wsel:toggle:{item_id}")
+        number_row.append(button)
         if len(number_row) == 4:
             rows.append(number_row)
             number_row = []
     if number_row:
         rows.append(number_row)
-    rows.append([CallbackButton(text="Выбрать несколько", payload="wsel:start")])
+    return rows
+
+
+def _nav_row(code: str, page: int, page_count: int):
+    from maxapi.types import CallbackButton
+
+    nav = []
+    if page > 0:
+        nav.append(CallbackButton(text="Назад", payload=f"wboard:{code}:{page - 1}"))
+    if page < page_count - 1:
+        nav.append(CallbackButton(text="Дальше", payload=f"wboard:{code}:{page + 1}"))
+    return [nav] if nav else []
+
+
+def max_wardrobe_keyboard(items: list[dict], code: str = "all", page: int = 0, page_count: int = 1) -> object:
+    from bot_max.keyboards import _inline_kb
+    from maxapi.types import CallbackButton
+
+    rows = _filter_rows()
+    rows.extend(_number_rows(items, page, None))
+    rows.extend(_nav_row(code, page, page_count))
+    rows.append([CallbackButton(text="Выбрать несколько", payload=f"wsel:start:{code}:{page}")])
     rows.append([CallbackButton(text="Очистить весь гардероб", payload="wclear:ask")])
     return _inline_kb(rows)
 
 
-# ─── Кнопка «Мой гардероб» ─────────────────────────────────
+def _add_item_keyboard():
+    from bot_max.keyboards import _inline_kb
+    from maxapi.types import CallbackButton
 
-async def _send_max_wardrobe(bot, chat_id, items: list[dict]) -> None:
-    """Список с номерами. Коллаж собирается общим сервисом; вложение в MAX нет чем отправить."""
+    return _inline_kb([[CallbackButton(text="Добавить вещь", payload="action:upload")]])
+
+
+async def _show_max_board(bot, chat_id, user_id: int, code: str, page: int, context, *, selecting: bool = False) -> None:
+    if code not in _FILTER_CODES:
+        code = "all"
+    items = await get_items(user_id)
+    if code != "all":
+        items = [item for item in items if item.get("category") == code]
+    if not items and code == "all":
+        if context is not None:
+            await context.update_data(
+                pending_board_view={"category": "all", "page": 0},
+                pending_selection=None,
+                pending_confirm=None,
+            )
+        await bot.send_message(chat_id=chat_id, text="Гардероб пуст.", attachments=[_add_item_keyboard()])
+        return
+    page_count = max(1, (len(items) + _PAGE_SIZE - 1) // _PAGE_SIZE) if items else 1
+    page = min(max(page, 0), page_count - 1) if items else 0
+    if context is not None:
+        await context.update_data(pending_board_view={"category": code, "page": page})
+        if not selecting:
+            await context.update_data(pending_selection=None, pending_confirm=None)
     if not items:
         await bot.send_message(
             chat_id=chat_id,
-            text="Гардероб пуст.",
-            attachments=[menu_keyboard()],
+            text=f"{section_name(code)}: пусто",
+            attachments=[max_wardrobe_keyboard([], code=code, page=0, page_count=1)],
         )
         return
-    page = items[:12]
+    start = page * _PAGE_SIZE
+    page_items = items[start:start + _PAGE_SIZE]
+    selected: set[int] = set()
+    if selecting and context is not None:
+        data = await context.get_data()
+        selected = _id_set(data.get("pending_selection"))
+    caption = max_wardrobe_text(page_items, page)
+    if selecting:
+        keyboard = _select_keyboard(page_items, selected, code=code, page=page, page_count=page_count)
+    else:
+        keyboard = max_wardrobe_keyboard(page_items, code=code, page=page, page_count=page_count)
+    tiles = []
+    for offset, item in enumerate(page_items, start=1):
+        item_id = _payload_int(item.get("id"))
+        photo = _tile_photo(user_id, item_id) if item_id is not None else None
+        tiles.append((page * _PAGE_SIZE + offset, photo))
     try:
         from services.wardrobe_board import render_numbered_collage
-        render_numbered_collage([(index, None) for index in range(1, len(page) + 1)])
+
+        photo = render_numbered_collage(tiles)
     except Exception:
         logger.exception("MAX collage build failed, list is the fallback")
-    await bot.send_message(
-        chat_id=chat_id,
-        text=max_wardrobe_text(page),
-        attachments=[max_wardrobe_keyboard(page)],
-    )
+        await bot.send_message(chat_id=chat_id, text=caption, attachments=[keyboard])
+        return
+    await send_image_message(bot, chat_id, photo, caption, keyboard, filename="wardrobe.jpg")
 
 
 @router.message_callback(F.callback.payload == "action:wardrobe")
 async def cb_wardrobe(event: MessageCallback, context: MemoryContext):
     await event.answer()
-    user_id = event.callback.user.user_id
-    chat_id = event.message.recipient.chat_id if event.message else None
+    chat_id = _chat_id(event)
     if not chat_id:
         return
-    await _send_max_wardrobe(event.bot, chat_id, await get_items(user_id))
+    await _show_max_board(event.bot, chat_id, event.callback.user.user_id, "all", 0, context)
 
 
 @router.message_callback(F.callback.payload.startswith("wboard:"))
@@ -394,18 +489,11 @@ async def cb_wardrobe_filter(event: MessageCallback, context: MemoryContext):
         await _not_understood(event)
         return
     await event.answer()
-    code, _page = parsed
-    user_id = event.callback.user.user_id
+    code, page = parsed
     chat_id = _chat_id(event)
     if not chat_id:
         return
-    items = await get_items(user_id)
-    if code != "all":
-        items = [item for item in items if item.get("category") == code]
-    if not items:
-        await event.bot.send_message(chat_id=chat_id, text=f"{section_name(code)}: пусто", attachments=[menu_keyboard()])
-        return
-    await _send_max_wardrobe(event.bot, chat_id, items)
+    await _show_max_board(event.bot, chat_id, event.callback.user.user_id, code, page, context)
 
 
 @router.message_callback(F.callback.payload.startswith("wmove:"))
@@ -495,7 +583,8 @@ async def cb_clear_no(event: MessageCallback, context: MemoryContext):
     await _replace_confirm(event, "Хорошо, не удаляю")
     chat_id = _chat_id(event)
     if chat_id:
-        await _send_max_wardrobe(event.bot, chat_id, await get_items(event.callback.user.user_id))
+        code, page = _saved_view(await context.get_data())
+        await _show_max_board(event.bot, chat_id, event.callback.user.user_id, code, page, context)
 
 
 @router.message_callback(F.callback.payload == "wclear:yes")
@@ -515,41 +604,43 @@ async def cb_clear_yes(event: MessageCallback, context: MemoryContext):
     await _replace_confirm(event, "Удалено")
     chat_id = _chat_id(event)
     if chat_id:
-        await _send_max_wardrobe(event.bot, chat_id, [])
+        await _show_max_board(event.bot, chat_id, user_id, "all", 0, context)
 
 
-def _select_keyboard(items: list[dict], selected: set[int]):
+def _select_keyboard(
+    items: list[dict],
+    selected: set[int],
+    code: str = "all",
+    page: int = 0,
+    page_count: int = 1,
+):
     from bot_max.keyboards import _inline_kb
     from maxapi.types import CallbackButton
 
-    rows = []
-    row = []
-    for index, item in enumerate(items[:12], start=1):
-        item_id = int(item["id"])
-        mark = "✅ " if item_id in selected else ""
-        row.append(CallbackButton(text=f"{mark}{index}", payload=f"wsel:toggle:{item_id}"))
-        if len(row) == 4:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
+    rows = _filter_rows()
+    rows.extend(_number_rows(items, page, selected))
+    rows.extend(_nav_row(code, page, page_count))
     rows.append([CallbackButton(text=f"Удалить выбранные ({len(selected)})", payload="wsel:ask")])
     rows.append([CallbackButton(text="Отмена", payload="wsel:cancel")])
     return _inline_kb(rows)
 
 
-@router.message_callback(F.callback.payload == "wsel:start")
+@router.message_callback(F.callback.payload.startswith("wsel:start"))
 async def cb_select_start(event: MessageCallback, context: MemoryContext):
+    parsed = _parse_select_start(event.callback.payload)
+    if parsed is None:
+        await _not_understood(event)
+        return
     await event.answer()
-    await context.update_data(pending_selection=[])
-    chat_id = event.message.recipient.chat_id if event.message else None
+    code, page = parsed
+    if code is None:
+        code, page = _saved_view(await context.get_data())
+    await context.update_data(pending_selection=[], pending_board_view={"category": code, "page": page})
+    chat_id = _chat_id(event)
     if not chat_id:
         return
-    items = await get_items(event.callback.user.user_id)
-    await event.bot.send_message(
-        chat_id=chat_id,
-        text=max_wardrobe_text(items[:12]) or "Гардероб пуст.",
-        attachments=[_select_keyboard(items, set())],
+    await _show_max_board(
+        event.bot, chat_id, event.callback.user.user_id, code, page, context, selecting=True,
     )
 
 
@@ -567,24 +658,23 @@ async def cb_select_toggle(event: MessageCallback, context: MemoryContext):
     else:
         selected.add(item_id)
     await context.update_data(pending_selection=sorted(selected))
-    chat_id = event.message.recipient.chat_id if event.message else None
+    chat_id = _chat_id(event)
     if not chat_id:
         return
-    items = await get_items(event.callback.user.user_id)
-    await event.bot.send_message(
-        chat_id=chat_id,
-        text=max_wardrobe_text(items[:12]),
-        attachments=[_select_keyboard(items, selected)],
+    code, page = _saved_view(await context.get_data())
+    await _show_max_board(
+        event.bot, chat_id, event.callback.user.user_id, code, page, context, selecting=True,
     )
 
 
 @router.message_callback(F.callback.payload == "wsel:cancel")
 async def cb_select_cancel(event: MessageCallback, context: MemoryContext):
     await event.answer()
-    await context.update_data(pending_selection=None)
-    chat_id = event.message.recipient.chat_id if event.message else None
+    code, page = _saved_view(await context.get_data())
+    await context.update_data(pending_selection=None, pending_confirm=None)
+    chat_id = _chat_id(event)
     if chat_id:
-        await _send_max_wardrobe(event.bot, chat_id, await get_items(event.callback.user.user_id))
+        await _show_max_board(event.bot, chat_id, event.callback.user.user_id, code, page, context)
 
 
 @router.message_callback(F.callback.payload == "wsel:ask")
@@ -614,18 +704,14 @@ async def cb_select_ask(event: MessageCallback, context: MemoryContext):
 
 @router.message_callback(F.callback.payload == "wsel:no")
 async def cb_select_no(event: MessageCallback, context: MemoryContext):
-    data = await context.get_data()
-    selected = _id_set(data.get("pending_selection"))
     await context.update_data(pending_confirm=None)
     await _replace_confirm(event, "Хорошо, не удаляю")
     chat_id = _chat_id(event)
     if not chat_id:
         return
-    items = await get_items(event.callback.user.user_id)
-    await event.bot.send_message(
-        chat_id=chat_id,
-        text=max_wardrobe_text(items[:12]),
-        attachments=[_select_keyboard(items, selected)],
+    code, page = _saved_view(await context.get_data())
+    await _show_max_board(
+        event.bot, chat_id, event.callback.user.user_id, code, page, context, selecting=True,
     )
 
 
@@ -649,9 +735,10 @@ async def cb_select_yes(event: MessageCallback, context: MemoryContext):
             removed.append(item_id)
     _purge_stored_photos(user_id, removed)
     await _replace_confirm(event, "Удалено")
-    chat_id = event.message.recipient.chat_id if event.message else None
+    chat_id = _chat_id(event)
     if chat_id:
-        await _send_max_wardrobe(event.bot, chat_id, await get_items(user_id))
+        code, page = _saved_view(await context.get_data())
+        await _show_max_board(event.bot, chat_id, user_id, code, page, context)
 
 
 @router.message_callback(F.callback.payload.startswith("witem:"))
@@ -732,4 +819,5 @@ async def cb_item_delete_yes(event: MessageCallback, context: MemoryContext):
     await _replace_confirm(event, "Удалила")
     chat_id = _chat_id(event)
     if chat_id:
-        await _send_max_wardrobe(event.bot, chat_id, await get_items(user_id))
+        code, page = _saved_view(await context.get_data())
+        await _show_max_board(event.bot, chat_id, user_id, code, page, context)
