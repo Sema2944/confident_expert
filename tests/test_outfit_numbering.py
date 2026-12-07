@@ -4,7 +4,20 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from bot.routers import outfits as outfits_router
+from bot.routers.outfits import outfit_choice_hint
 from services.outfit_generation_service import OutfitResult
+
+
+class OutfitHintTests(unittest.TestCase):
+    def test_several_outfits_hint_names_the_buttons(self) -> None:
+        text = outfit_choice_hint(3)
+        self.assertNotIn("Цифра", text)
+        self.assertIn("Нажми", text)
+        self.assertIn("«Сохранить 1»", text)
+        self.assertIn("«На манекене 1»", text)
+        single = outfit_choice_hint(1)
+        self.assertIn("«Сохранить»", single)
+        self.assertNotIn("Сохранить 1", single)
 
 
 class ShownOutfitNumberTests(unittest.IsolatedAsyncioTestCase):
@@ -46,6 +59,8 @@ class ShownOutfitNumberTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(texts.index("Образ 1/2:"), texts.index("Первый"))
         self.assertLess(texts.index("Образ 2/2:"), texts.index("Третий"))
         self.assertNotIn("Пустой", texts)
+        self.assertIn(outfit_choice_hint(2), texts)
+        self.assertNotIn("Цифра", texts)
 
         markup = None
         labels: list[str] = []

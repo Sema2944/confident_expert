@@ -127,6 +127,16 @@ def _single_flight(handler):
     return wrapper
 
 
+def outfit_choice_hint(count: int) -> str:
+    """Подсказка под кнопки, которые сейчас на экране."""
+    if count == 1:
+        return "«Сохранить» запоминает образ, «На манекене» показывает его на фигуре."
+    return (
+        "Нажми «Сохранить 1», чтобы оставить образ, "
+        "или «На манекене 1», чтобы увидеть его на фигуре."
+    )
+
+
 def _actor_id(message: Message, user_id: int | None = None) -> int:
     """Id человека. У callback.message from_user — это сам бот, поэтому id передают явно."""
     if user_id:
@@ -1450,10 +1460,7 @@ async def _generate_and_show_multi_outfits(
 
     await increment_outfit_count(user_id)
 
-    if len(outfits_data) == 1:
-        hint = "«Сохранить» запоминает образ, «На манекене» показывает его на фигуре."
-    else:
-        hint = "Цифра сохраняет образ, «На манекене» показывает его на фигуре."
+    hint = outfit_choice_hint(len(outfits_data))
     await message.answer(hint, reply_markup=outfit_choice_keyboard(len(outfits_data)))
 
     if len(outfits_data) < 3:
