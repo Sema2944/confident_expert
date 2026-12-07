@@ -1,0 +1,341 @@
+"""Карточка вещи MAX, обработчики payload и защита от кривого callback."""
+
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image
+
+from bot import storage
+from bot.routers.wardrobe import (
+    misplace_item,
+    move_item_to_section,
+    place_into_section,
+    wardrobe_board_page,
+    wardrobe_item_detail,
+    wardrobe_select_start,
+    wardrobe_select_toggle,
+)
+from bot.storage import add_item, get_items, init_storage
+from bot_max.handlers.wardrobe import (
+    _select_keyboard,
+    cb_item_card,
+    cb_item_delete_ask,
+    cb_item_delete_no,
+    cb_item_delete_yes,
+    cb_misplace,
+    cb_move_section,
+    cb_place_section,
+    cb_select_ask,
+    cb_select_cancel,
+    cb_select_no,
+    cb_select_start,
+    cb_select_yes,
+    cb_select_toggle,
+    cb_clear_ask,
+    cb_clear_no,
+    cb_clear_yes,
+    cb_upload,
+    cb_wardrobe,
+    cb_wardrobe_filter,
+    max_item_card_keyboard,
+    max_wardrobe_keyboard,
+)
+from bot_max.keyboards import misplace_keyboard, place_section_keyboard
+from bot_max.send_image import send_image_message
+from maxapi.types.input_media import InputMediaBuffer
+
+
+class _Context:
+    def __init__(self, **data):
+        self.data = dict(data)
+        self.state = None
+
+    async def update_data(self, **kwargs):
+        self.data.update(kwargs)
+
+    async def get_data(self):
+        return dict(self.data)
+
+    async def set_state(self, value):
+        self.state = value
+
+
+class _State(_Context):
+    pass
+
+
+def _jpeg() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), (20, 40, 60)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+def _max_event(payload: str, user_id: int = 5, chat_id: int = 9):
+    event = AsyncMock()
+    event.callback.payload = payload
+    event.callback.user.user_id = user_id
+    event.message.recipient.chat_id = chat_id
+    event.bot = AsyncMock()
+    event.answer = AsyncMock()
+    return event
+
+
+def _tg_callback(data: str, user_id: int):
+    callback = AsyncMock()
+    callback.data = data
+    callback.from_user.id = user_id
+    callback.message = AsyncMock()
+    callback.message.from_user.id = user_id
+    return callback
+
+
+def _payloads(keyboard) -> list[str]:
+    found = []
+    for row in keyboard.payload.buttons:
+        for button in row:
+            found.append(button.payload)
+    return found
+
+
+class MaxItemCardTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev = storage._STORAGE_PATH
+        storage._STORAGE_PATH = Path(self._tmpdir.name) / "wardrobe.sqlite3"
+        await init_storage()
+        self.user_id = 5101
+
+    async def asyncTearDown(self) -> None:
+        storage._STORAGE_PATH = self._prev
+        self._tmpdir.cleanup()
+
+    async def _add(self, user_id: int | None = None, name: str = "Синяя рубашка", category: str = "top") -> int:
+        return await add_item(
+            user_id=self.user_id if user_id is None else user_id,
+            category=category,
+            telegram_file_id=f"file-{name}",
+            display_name=name,
+        )
+
+    def test_wardrobe_keyboards_have_handlers(self) -> None:
+        keyboards = [
+            max_wardrobe_keyboard([{"id": 5, "display_name": "Шапка"}]),
+            _select_keyboard([{"id": 5, "display_name": "Шапка"}], {5}),
+            max_item_card_keyboard(5),
+            misplace_keyboard(5),
+            place_section_keyboard("wplace"),
+            place_section_keyboard("wset:5"),
+        ]
+        handlers = {
+            "wboard:": cb_wardrobe_filter,
+            "witem:": cb_item_card,
+            "wsel:start": cb_select_start,
+            "wsel:toggle:": cb_select_toggle,
+            "wsel:ask": cb_select_ask,
+            "wsel:cancel": cb_select_cancel,
+            "wsel:yes": cb_select_yes,
+            "wsel:no": cb_select_no,
+            "wclear:ask": cb_clear_ask,
+            "wclear:yes": cb_clear_yes,
+            "wclear:no": cb_clear_no,
+            "wmove:": cb_misplace,
+            "wset:": cb_move_section,
+            "wplace:": cb_place_section,
+            "wdel:ask:": cb_item_delete_ask,
+            "wdel:yes:": cb_item_delete_yes,
+            "wdel:no:": cb_item_delete_no,
+            "action:wardrobe": cb_wardrobe,
+            "action:upload": cb_upload,
+        }
+        seen = []
+        for keyboard in keyboards:
+            seen.extend(_payloads(keyboard))
+        self.assertTrue(seen)
+        for payload in seen:
+            matches = [key for key in handlers if payload == key or payload.startswith(key)]
+            self.assertTrue(matches, payload)
+            handler = handlers[max(matches, key=len)]
+            self.assertTrue(callable(handler))
+
+    async def test_number_opens_own_card_with_photo(self) -> None:
+        item_id = await self._add()
+        event = _max_event(f"witem:{item_id}", self.user_id)
+        photo = _jpeg()
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=photo):
+            await cb_item_card(event, _Context())
+        sent = event.bot.send_message.await_args.kwargs
+        self.assertIn("Синяя рубашка", sent["text"])
+        self.assertIn("Верх", sent["text"])
+        self.assertIsInstance(sent["attachments"][0], InputMediaBuffer)
+        self.assertEqual(sent["attachments"][0].buffer, photo)
+        buttons = _payloads(sent["attachments"][1])
+        self.assertIn(f"wmove:{item_id}", buttons)
+        self.assertIn(f"wdel:ask:{item_id}", buttons)
+        self.assertIn("action:wardrobe", buttons)
+
+    async def test_card_without_photo_is_text(self) -> None:
+        item_id = await self._add()
+        event = _max_event(f"witem:{item_id}", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_item_card(event, _Context())
+        sent = event.bot.send_message.await_args.kwargs
+        self.assertIn("Синяя рубашка", sent["text"])
+        self.assertNotIsInstance(sent["attachments"][0], InputMediaBuffer)
+        event.bot.send_message.assert_awaited()
+
+    async def test_foreign_and_bad_item_do_not_change_rows(self) -> None:
+        own_id = await self._add(name="Своя")
+        foreign_id = await self._add(user_id=9090, name="Чужая")
+        event = _max_event(f"witem:{foreign_id}", self.user_id)
+        with patch("bot_max.handlers.wardrobe._tile_photo", return_value=None):
+            await cb_item_card(event, _Context())
+        self.assertIn("Не нашла", event.bot.send_message.await_args.kwargs["text"])
+        self.assertEqual(len(await get_items(9090)), 1)
+        self.assertEqual(len(await get_items(self.user_id)), 1)
+
+        move = _max_event(f"wset:{foreign_id}:shoes", self.user_id)
+        await cb_move_section(move, _Context())
+        foreign = (await get_items(9090))[0]
+        self.assertEqual(foreign["category"], "top")
+        self.assertEqual((await get_items(self.user_id))[0]["id"], own_id)
+
+    async def test_bad_max_payload_does_not_touch_storage(self) -> None:
+        item_id = await self._add()
+        before = await get_items(self.user_id)
+        cases = [
+            (cb_item_card, "witem:"),
+            (cb_item_card, "witem:abc"),
+            (cb_item_card, f"witem:{item_id}:extra"),
+            (cb_wardrobe_filter, "wboard:"),
+            (cb_wardrobe_filter, "wboard:all:x"),
+            (cb_wardrobe_filter, "wboard:all:1:2"),
+            (cb_wardrobe_filter, "wboard:nope"),
+            (cb_select_toggle, "wsel:toggle:"),
+            (cb_select_toggle, "wsel:toggle:abc"),
+            (cb_select_toggle, f"wsel:toggle:{item_id}:2"),
+            (cb_misplace, "wmove:"),
+            (cb_misplace, "wmove:abc"),
+            (cb_misplace, f"wmove:{item_id}:1"),
+            (cb_move_section, "wset:abc:top"),
+            (cb_move_section, f"wset:{item_id}:top:extra"),
+            (cb_move_section, f"wset:{item_id}:nope"),
+            (cb_place_section, "wplace:"),
+            (cb_place_section, "wplace:top:extra"),
+            (cb_place_section, "wplace:nope"),
+            (cb_item_delete_yes, "wdel:yes:abc"),
+            (cb_item_delete_yes, "wdel:yes:1:2"),
+            (cb_item_delete_ask, "wdel:ask:"),
+        ]
+        context = _Context(pending_place={"file_token": "max:1:photo", "photo_url": "https://example.test/a"})
+        for handler, payload in cases:
+            event = _max_event(payload, self.user_id)
+            await handler(event, context)
+            self.assertIn("Не поняла", event.bot.send_message.await_args.kwargs["text"])
+        self.assertEqual(await get_items(self.user_id), before)
+        self.assertEqual(len(await get_items(self.user_id)), 1)
+
+    async def test_old_section_button_still_opens_filter(self) -> None:
+        await self._add(name="Кеды", category="shoes")
+        await self._add(name="Рубашка", category="top")
+        event = _max_event("wboard:shoes", self.user_id)
+        await cb_wardrobe_filter(event, _Context())
+        text = event.bot.send_message.await_args.kwargs["text"]
+        self.assertIn("Кеды", text)
+        self.assertNotIn("Рубашка", text)
+
+    async def test_delete_yes_once_and_repeat_does_not_purge_again(self) -> None:
+        item_id = await self._add()
+        ask = _max_event(f"wdel:ask:{item_id}", self.user_id)
+        await cb_item_delete_ask(ask, _Context())
+        self.assertIn("Удалить эту вещь?", ask.bot.send_message.await_args.kwargs["text"])
+        self.assertEqual(len(await get_items(self.user_id)), 1)
+        yes = _max_event(f"wdel:yes:{item_id}", self.user_id)
+        with patch("services.s3_storage_service.s3_service") as s3:
+            await cb_item_delete_yes(yes, _Context())
+            self.assertEqual(await get_items(self.user_id), [])
+            s3.delete_photo.assert_called_once_with(self.user_id, item_id)
+            s3.delete_photo.reset_mock()
+            again = _max_event(f"wdel:yes:{item_id}", self.user_id)
+            await cb_item_delete_yes(again, _Context())
+            s3.delete_photo.assert_not_called()
+        self.assertEqual(await get_items(self.user_id), [])
+        self.assertEqual(again.answer.await_args.kwargs["new_text"], "Не нашла эту вещь.")
+        no = _max_event(f"wdel:no:{item_id}", self.user_id)
+        await cb_item_delete_no(no, _Context())
+        self.assertEqual(no.answer.await_args.kwargs["new_text"], "Хорошо, не удаляю")
+
+    async def test_image_helper_sends_buffer_and_falls_back_to_text(self) -> None:
+        photo = _jpeg()
+        keyboard = max_item_card_keyboard(3)
+        bot = AsyncMock()
+        sent = await send_image_message(bot, 9, photo, "подпись", keyboard)
+        self.assertTrue(sent)
+        attachments = bot.send_message.await_args.kwargs["attachments"]
+        self.assertIsInstance(attachments[0], InputMediaBuffer)
+        self.assertEqual(attachments[0].buffer, photo)
+        self.assertEqual(bot.send_message.await_args.kwargs["text"], "подпись")
+        self.assertIs(attachments[1], keyboard)
+
+        bot.send_message.side_effect = [RuntimeError("attachment.not.ready"), None]
+        sent = await send_image_message(bot, 9, photo, "подпись", keyboard)
+        self.assertFalse(sent)
+        fallback = bot.send_message.await_args.kwargs
+        self.assertEqual(fallback["text"], "подпись")
+        self.assertEqual(fallback["attachments"], [keyboard])
+
+
+class TelegramPayloadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev = storage._STORAGE_PATH
+        storage._STORAGE_PATH = Path(self._tmpdir.name) / "wardrobe.sqlite3"
+        await init_storage()
+        self.user_id = 5102
+
+    async def asyncTearDown(self) -> None:
+        storage._STORAGE_PATH = self._prev
+        self._tmpdir.cleanup()
+
+    async def test_bad_payload_answers_and_keeps_rows(self) -> None:
+        item_id = await add_item(
+            user_id=self.user_id,
+            category="top",
+            telegram_file_id="shirt",
+            display_name="Рубашка",
+        )
+        before = await get_items(self.user_id)
+        state = _State(pending_place={"file_id": "file-1", "analysis": {}}, pending_selection=["oops"])
+        cases = [
+            (wardrobe_board_page, "wboard:all:x", True),
+            (wardrobe_board_page, "wboard:all:1:2", True),
+            (wardrobe_board_page, "wboard:", True),
+            (wardrobe_board_page, "wboard:nope:0", True),
+            (wardrobe_select_start, "wsel:start:all", True),
+            (wardrobe_select_start, "wsel:start:all:x", True),
+            (wardrobe_select_start, "wsel:start:all:0:1", True),
+            (wardrobe_select_toggle, "wsel:toggle:abc", True),
+            (wardrobe_select_toggle, f"wsel:toggle:{item_id}:2", True),
+            (move_item_to_section, "wset:abc:top", True),
+            (move_item_to_section, f"wset:{item_id}:top:extra", True),
+            (move_item_to_section, f"wset:{item_id}:nope", True),
+            (misplace_item, "wmove:", True),
+            (misplace_item, "wmove:abc", True),
+            (misplace_item, f"wmove:{item_id}:1", True),
+            (place_into_section, "wplace:top:extra", True),
+            (place_into_section, "wplace:", True),
+            (place_into_section, "wplace:nope", True),
+            (wardrobe_item_detail, "wardrobe:item:abc", False),
+            (wardrobe_item_detail, "wardrobe:item:1:2", False),
+        ]
+        for handler, data, needs_state in cases:
+            callback = _tg_callback(data, self.user_id)
+            if needs_state:
+                await handler(callback, state)
+            else:
+                await handler(callback)
+            self.assertEqual(callback.message.answer.await_args.args[0], "Не поняла")
+        self.assertEqual(await get_items(self.user_id), before)
+        self.assertEqual((await get_items(self.user_id))[0]["category"], "top")

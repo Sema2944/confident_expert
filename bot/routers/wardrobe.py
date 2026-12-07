@@ -498,6 +498,22 @@ def _board_code(category: str | None) -> str:
     return category or "all"
 
 
+def _payload_int(value: object) -> int | None:
+    text = str(value).strip() if value is not None else ""
+    if not text.isdigit():
+        return None
+    return int(text)
+
+
+_BOARD_CODES = {code for code, _label in WARDROBE_FILTERS}
+_PLACE_CODES = {code for code, _label in PLACE_SECTIONS}
+
+
+async def _unparsed(callback: CallbackQuery) -> None:
+    if callback.message:
+        await callback.message.answer("Не поняла")
+
+
 def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
     """Стереть фото и вырезку. Ошибка S3 не должна срывать ответ пользователю."""
     try:
@@ -602,7 +618,12 @@ async def _selected_ids(state: FSMContext | None) -> set[int]:
     if state is None:
         return set()
     data = await state.get_data()
-    return {int(item_id) for item_id in (data.get("pending_selection") or [])}
+    found: set[int] = set()
+    for item_id in (data.get("pending_selection") or []):
+        parsed = _payload_int(item_id)
+        if parsed is not None:
+            found.add(parsed)
+    return found
 
 
 async def _show_wardrobe_board(
@@ -695,7 +716,11 @@ async def _current_board(state: FSMContext) -> tuple[str | None, int]:
     data = await state.get_data()
     view = data.get("pending_board_view") or {}
     code = str(view.get("category") or "all")
-    page = int(view.get("page") or 0)
+    if code not in _BOARD_CODES:
+        code = "all"
+    page = _payload_int(view.get("page"))
+    if page is None:
+        page = 0
     category = None if code == "all" else code
     return category, page
 
@@ -1079,7 +1104,11 @@ async def misplace_item(callback: CallbackQuery, state: FSMContext) -> None:
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    item_id = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    item_id = _payload_int(parts[1]) if len(parts) == 2 else None
+    if item_id is None:
+        await _unparsed(callback)
+        return
     await callback.message.answer("Куда положить?", reply_markup=_section_keyboard(f"wset:{item_id}"))
 
 
@@ -1090,13 +1119,14 @@ async def move_item_to_section(callback: CallbackQuery, state: FSMContext) -> No
         return
     parts = callback.data.split(":")
     if len(parts) != 3:
+        await _unparsed(callback)
         return
-    _prefix, item_id, category = parts
-    allowed = {code for code, _label in PLACE_SECTIONS}
-    if category not in allowed:
-        await callback.message.answer("Не понял раздел.")
+    item_id = _payload_int(parts[1])
+    category = parts[2]
+    if item_id is None or category not in _PLACE_CODES:
+        await _unparsed(callback)
         return
-    updated = await update_item_category(callback.from_user.id, int(item_id), category)
+    updated = await update_item_category(callback.from_user.id, item_id, category)
     if not updated:
         await callback.message.answer("Не нашла эту вещь.")
         return
@@ -1108,11 +1138,11 @@ async def place_into_section(callback: CallbackQuery, state: FSMContext) -> None
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    category = callback.data.split(":", 1)[1]
-    allowed = {code for code, _label in PLACE_SECTIONS}
-    if category not in allowed:
-        await callback.message.answer("Не понял раздел.")
+    parts = callback.data.split(":")
+    if len(parts) != 2 or parts[1] not in _PLACE_CODES:
+        await _unparsed(callback)
         return
+    category = parts[1]
     data = await state.get_data()
     pending = dict(data.get("pending_place") or {})
     analysis_payload = dict(pending.get("analysis") or {})
@@ -1739,10 +1769,18 @@ async def wardrobe_board_page(callback: CallbackQuery, state: FSMContext) -> Non
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    _prefix, code, page_text = callback.data.split(":", 2)
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await _unparsed(callback)
+        return
+    code = parts[1]
+    page = _payload_int(parts[2])
+    if page is None or code not in _BOARD_CODES:
+        await _unparsed(callback)
+        return
     category = None if code == "all" else code
     await _show_wardrobe_board(
-        callback.message, callback.from_user.id, category, int(page_text), state,
+        callback.message, callback.from_user.id, category, page, state,
     )
 
 
@@ -1751,11 +1789,19 @@ async def wardrobe_select_start(callback: CallbackQuery, state: FSMContext) -> N
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    _name, _action, code, page_text = callback.data.split(":", 3)
+    parts = callback.data.split(":")
+    if len(parts) != 4 or parts[1] != "start":
+        await _unparsed(callback)
+        return
+    code = parts[2]
+    page = _payload_int(parts[3])
+    if page is None or code not in _BOARD_CODES:
+        await _unparsed(callback)
+        return
     await state.update_data(pending_selection=[])
     category = None if code == "all" else code
     await _show_wardrobe_board(
-        callback.message, callback.from_user.id, category, int(page_text), state, selecting=True,
+        callback.message, callback.from_user.id, category, page, state, selecting=True,
     )
 
 
@@ -1764,7 +1810,14 @@ async def wardrobe_select_toggle(callback: CallbackQuery, state: FSMContext) -> 
     await _safe_answer(callback)
     if not callback.message or not callback.data:
         return
-    item_id = int(callback.data.rsplit(":", 1)[-1])
+    parts = callback.data.split(":")
+    if len(parts) != 3 or parts[1] != "toggle":
+        await _unparsed(callback)
+        return
+    item_id = _payload_int(parts[2])
+    if item_id is None:
+        await _unparsed(callback)
+        return
     selected = await _selected_ids(state)
     if item_id in selected:
         selected.remove(item_id)
@@ -1927,9 +1980,16 @@ async def wardrobe_item_detail(callback: CallbackQuery) -> None:
         await callback.answer()
     except Exception:
         pass
-    if not callback.message:
+    if not callback.message or not callback.data:
         return
-    item_id = int(callback.data.split(":", 2)[2])
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await _unparsed(callback)
+        return
+    item_id = _payload_int(parts[2])
+    if item_id is None:
+        await _unparsed(callback)
+        return
     user_id = callback.from_user.id
     items = await get_items(user_id)
     item = next((i for i in items if int(i["id"]) == item_id), None)
