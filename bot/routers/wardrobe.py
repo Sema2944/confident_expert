@@ -2474,7 +2474,8 @@ async def capsule_add_item_handler(callback: CallbackQuery) -> None:
     capsule = await get_capsule_by_id(callback.from_user.id, capsule_id)
     if capsule:
         items = await get_capsule_items(callback.from_user.id, capsule_id)
-        await _show_capsule(callback.message, callback.from_user.id, capsule, items)
+        gender = await _profile_gender(callback.from_user.id)
+        await _show_capsule(callback.message, callback.from_user.id, capsule, items, gender=gender)
 
 
 @router.callback_query(F.data.startswith("capsule:rmitem:"))
@@ -2491,7 +2492,8 @@ async def capsule_remove_item_handler(callback: CallbackQuery) -> None:
     capsule = await get_capsule_by_id(callback.from_user.id, capsule_id)
     if capsule:
         items = await get_capsule_items(callback.from_user.id, capsule_id)
-        await _show_capsule(callback.message, callback.from_user.id, capsule, items)
+        gender = await _profile_gender(callback.from_user.id)
+        await _show_capsule(callback.message, callback.from_user.id, capsule, items, gender=gender)
 
 
 @router.callback_query(F.data.startswith("capsule:outfit:"))
