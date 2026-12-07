@@ -501,7 +501,7 @@ def explain_score(result: ScoreResult) -> str:
         notes.append("Формальность подходит поводу.")
     if result.components.get("silhouette_balance", 0) >= 14:
         notes.append("Силуэт уравновешен.")
-    return " ".join(notes) or "Образ собран из ваших вещей."
+    return " ".join(notes) or "Образ собран из твоих вещей."
 
 
 def suggest_one_swap(
