@@ -529,20 +529,23 @@ async def _close_confirm(callback: CallbackQuery, text: str) -> None:
 
 def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
     """Стереть фото и вырезку. Ошибка S3 не должна срывать ответ пользователю."""
-    try:
-        from services.s3_storage_service import s3_service
-    except Exception:
-        logging.exception("S3 service import failed")
-        return
-    for item_id in item_ids:
-        try:
-            s3_service.delete_photo(user_id, int(item_id))
-        except Exception:
-            logging.exception("S3 delete photo failed item=%s", item_id)
-        try:
-            s3_service.delete_cutout(user_id, int(item_id))
-        except Exception:
-            logging.exception("S3 delete cutout failed item=%s", item_id)
+    from services.photo_purge import purge_stored_photos
+
+    purge_stored_photos(user_id, item_ids)
+
+
+def _miniapp_button() -> InlineKeyboardButton | None:
+    """Кнопка Mini App только когда её явно включили. Иначе доска как раньше."""
+    from aiogram.types import WebAppInfo
+
+    from config.settings import settings
+
+    if not settings.miniapp_enabled:
+        return None
+    url = (settings.miniapp_public_url or "").strip()
+    if not url:
+        return None
+    return InlineKeyboardButton(text="Открыть гардероб", web_app=WebAppInfo(url=url))
 
 
 def _tile_photo(user_id: int, item_id: int) -> bytes | None:
@@ -617,6 +620,9 @@ def wardrobe_board_keyboard(
         ])
     rows.append([InlineKeyboardButton(text="Очистить весь гардероб", callback_data="wclear:ask")])
     rows.append([InlineKeyboardButton(text="Силуэт", callback_data="profile:gender")])
+    miniapp = _miniapp_button()
+    if miniapp is not None:
+        rows.append([miniapp])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

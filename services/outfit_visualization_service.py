@@ -105,8 +105,15 @@ class MannequinBrief(NamedTuple):
     references: list[tuple[str, bytes]]
 
 
-async def describe_items_for_mannequin(bot, items_payload: dict[str, list[str]]) -> MannequinBrief:
-    """Шаг 1: фото вещей → vision-описание и те же байты для images/edits."""
+async def describe_items_for_mannequin(
+    bot,
+    items_payload: dict[str, list[str]],
+    extra_photos: dict[str, bytes] | None = None,
+) -> MannequinBrief:
+    """Шаг 1: фото вещей → vision-описание и те же байты для images/edits.
+
+    extra_photos — запас, если Telegram не отдал файл. Бот его не передаёт.
+    """
     slots: list[tuple[str, str]] = []
     for category in _MANNEQUIN_CATEGORIES:
         for file_id in items_payload.get(category) or []:
@@ -133,10 +140,16 @@ async def describe_items_for_mannequin(bot, items_payload: dict[str, list[str]])
     references: list[tuple[str, bytes]] = []
 
     for category, file_id in slots:
-        try:
-            photo_bytes = await download_telegram_photo(bot, file_id)
-        except Exception:
-            logger.exception("Failed to download photo %s", file_id)
+        photo_bytes = None
+        if bot is not None:
+            try:
+                photo_bytes = await download_telegram_photo(bot, file_id)
+            except Exception:
+                logger.exception("Failed to download photo %s", file_id)
+                photo_bytes = None
+        if not photo_bytes and extra_photos:
+            photo_bytes = extra_photos.get(file_id)
+        if not photo_bytes:
             continue
         references.append((category, photo_bytes))
         if settings.ai_api_key:
