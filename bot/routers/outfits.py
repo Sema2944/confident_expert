@@ -1395,12 +1395,9 @@ async def _generate_and_show_multi_outfits(
     if base_label:
         await message.answer(f"{base_cat_emoji} Базовая вещь: {base_label}")
 
-    # Store outfits in state for later pick
-    outfits_data = []
-    for i, outfit in enumerate(outfits):
-        title = f"Образ {i + 1}/{len(outfits)}:"
-        await message.answer(title)
-
+    # Номер и общее число — только по образам, которые удалось показать.
+    prepared = []
+    for outfit in outfits:
         outfit_image = await outfit_image_service.render_outfit_image(
             bot=message.bot,
             items_payload=outfit.items,
@@ -1408,19 +1405,20 @@ async def _generate_and_show_multi_outfits(
             occasion=occasion,
             season=season,
         )
-        showed = False
+        file_ids = _collect_outfit_file_ids(outfit.items)
+        if outfit_image or file_ids:
+            prepared.append((outfit, outfit_image))
+
+    outfits_data = []
+    total = len(prepared)
+    for index, (outfit, outfit_image) in enumerate(prepared, start=1):
+        await message.answer(f"Образ {index}/{total}:")
         if outfit_image:
             await safe_answer_photo(message,
-                photo=BufferedInputFile(outfit_image, filename=f"outfit_{i + 1}.png"),
+                photo=BufferedInputFile(outfit_image, filename=f"outfit_{index}.png"),
             )
-            showed = True
         else:
-            outfit_file_ids = _collect_outfit_file_ids(outfit.items)
-            if outfit_file_ids:
-                await _send_outfit_item_photos(message, items, outfit.items, user_id)
-                showed = True
-        if not showed:
-            continue
+            await _send_outfit_item_photos(message, items, outfit.items, user_id)
 
         if outfit.description:
             await message.answer(outfit.description)
