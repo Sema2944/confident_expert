@@ -87,9 +87,9 @@ def _actor_id(message: Message, user_id: int | None = None) -> int:
     return 0
 
 
-async def _log_outfit_event(event_name: str, message: Message, **kwargs) -> None:
-    author_id = message.from_user.id if message.from_user else None
-    payload = {"event": event_name, "user_id": kwargs.pop("user_id", author_id), **kwargs}
+async def _log_outfit_event(event_name: str, message: Message, *, user_id: int | None = None, **kwargs) -> None:
+    # Из callback передавать user_id=callback.from_user.id: автор callback.message — бот.
+    payload = {"event": event_name, "user_id": _actor_id(message, user_id), **kwargs}
     logging.info("outfit_event %s", payload)
 
 
@@ -294,7 +294,7 @@ async def _generate_and_show_outfit(
             issues=outfit.issues,
             score=outfit.score,
         )
-        await _log_outfit_event("outfit_shown", message, occasion=occasion_code, season=season)
+        await _log_outfit_event("outfit_shown", message, user_id=user_id, occasion=occasion_code, season=season)
         await _send_outfit_reaction_prompt(message)
 
     await state.set_state(BotStates.menu)
@@ -447,7 +447,7 @@ async def like_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                 "Отлично! Я буду учитывать это при следующих подборках.",
                 reply_markup=after_like_keyboard(),
             )
-            await _log_outfit_event("outfit_like", callback.message)
+            await _log_outfit_event("outfit_like", callback.message, user_id=callback.from_user.id)
             # Опрос после первого лайка
             try:
                 from bot.routers.survey import show_survey_if_eligible
@@ -483,7 +483,7 @@ async def why_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                 ),
                 reply_markup=after_why_keyboard(),
             )
-            await _log_outfit_event("outfit_why", callback.message)
+            await _log_outfit_event("outfit_why", callback.message, user_id=callback.from_user.id)
     except Exception:
         logging.exception("Failed to handle outfit why callback")
 
@@ -517,7 +517,9 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             return
 
         await callback.message.answer("Собираю альтернативный вариант…")
-        await _log_outfit_event("outfit_reroll", callback.message, occasion=occasion_code, season=season)
+        await _log_outfit_event(
+            "outfit_reroll", callback.message, user_id=callback.from_user.id, occasion=occasion_code, season=season
+        )
 
         items = await get_items(callback.from_user.id)
         if not items:
@@ -604,7 +606,9 @@ async def reroll_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             season=season,
             image_prompt=new_outfit.image_prompt,
         )
-        await _log_outfit_event("outfit_shown", callback.message, occasion=occasion_code, season=season)
+        await _log_outfit_event(
+            "outfit_shown", callback.message, user_id=callback.from_user.id, occasion=occasion_code, season=season
+        )
         await _send_outfit_reaction_prompt(callback.message)
     except Exception:
         logging.exception("Failed to handle outfit reroll callback")
@@ -732,7 +736,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     await safe_answer_photo(callback.message,
                         photo=BufferedInputFile(generated, filename="outfit_visualization.png"),
                     )
-                    await _log_outfit_event("outfit_visualize", callback.message)
+                    await _log_outfit_event("outfit_visualize", callback.message, user_id=callback.from_user.id)
                     return
             await callback.message.answer("Не удалось подготовить визуализацию. Попробуйте чуть позже.")
             return
@@ -760,20 +764,25 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             if collage:
                 await safe_answer_photo(callback.message,
                     photo=BufferedInputFile(collage, filename="outfit_collage.png"),
-                    caption="⏳ Визуализация на манекене временно недоступна. Вот коллаж из ваших вещей:",
+                    caption=(
+                        "Визуализация на манекене сейчас не получилась. "
+                        "Вот коллаж из ваших вещей. Можно нажать «✨ Визуализация» ещё раз."
+                    ),
                 )
-                await _log_outfit_event("outfit_visualize_collage_fallback", callback.message)
+                await _log_outfit_event(
+                    "outfit_visualize_collage_fallback", callback.message, user_id=callback.from_user.id
+                )
                 return
-            # Fallback 2: стилизация по описанию
+            # Fallback 2: стилизация по описанию. Без vision-описания это картинка не по фото вещей.
             image_prompt = data.get("last_image_prompt")
-            if image_prompt:
+            if image_prompt and description:
                 generated = await image_service.generate_image(image_prompt)
                 if generated:
                     await callback.message.answer("Это стилизация по описанию. Вещи могут немного отличаться от ваших.")
                     await safe_answer_photo(callback.message,
                         photo=BufferedInputFile(generated, filename="outfit_visualization.png"),
                     )
-                    await _log_outfit_event("outfit_visualize", callback.message)
+                    await _log_outfit_event("outfit_visualize", callback.message, user_id=callback.from_user.id)
                     return
             await callback.message.answer("Не удалось подготовить визуализацию. Попробуйте чуть позже.")
             return
@@ -791,7 +800,9 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             photo=BufferedInputFile(mannequin_image, filename="mannequin_outfit.png"),
             caption=f"✨ Твой образ на манекене — фронт и профиль{quality_note}{remaining_note}",
         )
-        await _log_outfit_event("outfit_visualize", callback.message, premium=is_premium)
+        await _log_outfit_event(
+            "outfit_visualize", callback.message, user_id=callback.from_user.id, premium=is_premium
+        )
     except Exception:
         logging.exception("Failed to handle outfit visualize callback")
 

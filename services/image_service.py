@@ -41,7 +41,7 @@ class ImageService:
         response = None
         for attempt in range(self._MAX_RETRIES):
             try:
-                async with ai_async_client(60.0) as client:
+                async with ai_async_client(60.0, kind="image") as client:
                     response = await client.post(
                         f"{settings.image_api_base.rstrip('/')}/images/generations",
                         headers=headers,
