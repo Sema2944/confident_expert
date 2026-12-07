@@ -7,7 +7,9 @@ from maxapi import Router, F
 from maxapi.context import MemoryContext
 from maxapi.types import MessageCreated, MessageCallback
 
+from bot.routers.outfits import _s3_item_map
 from bot.storage import get_items, log_outfit_feedback, save_outfit_to_history
+from bot_max.send_image import send_image_message
 from bot_max.keyboards import (
     menu_keyboard, occasion_keyboard,
     outfit_reaction_keyboard, back_to_menu_keyboard,
@@ -144,22 +146,28 @@ async def _generate_outfit(bot, chat_id, user_id, context: MemoryContext):
     compliment = random.choice(COMPLIMENTS)
     text = f"✨ {title}\n\n{outfit.description}\n\n{compliment}"
 
-    # Попытка создать коллаж
     collage_bytes = None
     try:
         from services.outfit_service import OutfitImageService
+
         img_svc = OutfitImageService()
-        # Для MAX у нас нет Telegram file_id — используем photo_url
-        # Передаём None для s3_items, коллаж попробует скачать по URL
+        s3_items = _s3_item_map(items, user_id)
         collage_bytes = await img_svc.render_outfit_image(
-            bot=None, items_payload=outfit.items, s3_items=None,
-            occasion=occasion, season=season,
+            bot=bot,
+            items_payload=outfit.items,
+            s3_items=s3_items or None,
+            occasion=occasion,
+            season=season,
         )
     except Exception:
-        logger.debug("Collage generation failed for MAX")
+        logger.exception("Collage generation failed for MAX")
+        collage_bytes = None
 
-    # TODO: maxapi не поддерживает InputMediaBuffer — отправляем текст
-    if chat_id:
+    if chat_id and collage_bytes:
+        await send_image_message(
+            bot, chat_id, collage_bytes, text, outfit_reaction_keyboard(), filename="outfit.png",
+        )
+    elif chat_id:
         await bot.send_message(
             chat_id=chat_id,
             text=text,

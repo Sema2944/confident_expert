@@ -447,6 +447,75 @@ class MaxBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(item["display_name"] == "Рубашка" for item in left))
 
 
+class MaxOutfitImageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_outfit_collage_gets_s3_items_and_is_sent(self) -> None:
+        from types import SimpleNamespace
+
+        from bot_max.handlers import outfits as outfits_mod
+
+        outfit = SimpleNamespace(items={"top": ["file-1"]}, description="Синяя рубашка")
+        items = [{
+            "id": 3,
+            "telegram_file_id": "file-1",
+            "cutout_status": "ok",
+            "cutout_retry_at": "",
+        }]
+        render = AsyncMock(return_value=b"\x89PNG collage")
+        send = AsyncMock(return_value=True)
+        increment = AsyncMock()
+        context = _Context(occasion="walk", season="summer")
+        bot = AsyncMock()
+        with patch("bot_max.handlers.outfits.get_items", new=AsyncMock(return_value=items)), patch.object(
+            outfits_mod.outfit_service, "generate_outfits", new=AsyncMock(return_value=[outfit]),
+        ), patch(
+            "services.outfit_service.OutfitImageService.render_outfit_image", new=render,
+        ), patch(
+            "bot_max.handlers.outfits.send_image_message", new=send,
+        ), patch(
+            "bot_max.handlers.outfits.increment_outfit_count", new=increment,
+        ), patch(
+            "bot_max.handlers.outfits.save_outfit_to_history", new=AsyncMock(),
+        ):
+            await outfits_mod._generate_outfit(bot, 9, 5, context)
+        self.assertIs(render.await_args.kwargs["bot"], bot)
+        self.assertEqual(render.await_args.kwargs["s3_items"]["file-1"][0], 5)
+        self.assertEqual(render.await_args.kwargs["s3_items"]["file-1"][1], 3)
+        self.assertEqual(send.await_args.args[2], b"\x89PNG collage")
+        self.assertIn("Синяя рубашка", send.await_args.args[3])
+        increment.assert_awaited_once_with(5)
+
+    async def test_outfit_without_image_stays_text(self) -> None:
+        from types import SimpleNamespace
+
+        from bot_max.handlers import outfits as outfits_mod
+
+        outfit = SimpleNamespace(items={"top": ["file-1"]}, description="Только текст")
+        bot = AsyncMock()
+        send = AsyncMock()
+        increment = AsyncMock()
+        with patch(
+            "bot_max.handlers.outfits.get_items",
+            new=AsyncMock(return_value=[{"id": 3, "telegram_file_id": "file-1"}]),
+        ), patch.object(
+            outfits_mod.outfit_service, "generate_outfits", new=AsyncMock(return_value=[outfit]),
+        ), patch(
+            "services.outfit_service.OutfitImageService.render_outfit_image",
+            new=AsyncMock(return_value=None),
+        ), patch(
+            "bot_max.handlers.outfits.send_image_message", new=send,
+        ), patch(
+            "bot_max.handlers.outfits.increment_outfit_count", new=increment,
+        ), patch(
+            "bot_max.handlers.outfits.save_outfit_to_history", new=AsyncMock(),
+        ):
+            await outfits_mod._generate_outfit(bot, 9, 5, _Context())
+        send.assert_not_awaited()
+        self.assertIn("Только текст", bot.send_message.await_args.kwargs["text"])
+        increment.assert_awaited_once_with(5)
+        source = Path(__file__).resolve().parents[1].joinpath("bot_max/handlers/outfits.py").read_text()
+        self.assertNotIn("InputMediaBuffer", source)
+
+
 class ConfirmOnceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
