@@ -16,6 +16,14 @@ class Settings(BaseSettings):
     ai_api_key: str | None = None
     ai_api_base: str = "https://api.openai.com/v1"
     ai_model: str = "gpt-4.1-mini"
+    # Общий стилист. Пустая модель = ai_model. Фото и смена токенов выключены:
+    # подбор не становится дороже, пока это явно не включат.
+    stylist_core_enabled: bool = True
+    stylist_model: str = ""
+    stylist_vision: bool = False
+    stylist_reasoning_effort: str = ""
+    ai_use_completion_tokens: bool = False
+    stylist_context_max_items: int = 60
     image_api_key: str | None = None
     image_api_base: str = "https://api.openai.com/v1"
     image_model: str = "dall-e-3"
