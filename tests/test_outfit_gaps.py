@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import quote_plus, unquote_plus
 
 from bot.routers.outfits import outfit_gaps
-from services.outfit_gaps import suggest_missing_pieces
+from services.outfit_gaps import _ru_color, suggest_missing_pieces
 from services.visual_search_service import build_affiliate_link
 
 
@@ -196,3 +196,65 @@ class StylistGapTests(unittest.TestCase):
             ],
         )
         self.assertEqual(found, [])
+
+
+def _colored(*names: str) -> list[dict]:
+    return [{"category": "top", "type": "shirt", "primary_color": name} for name in names]
+
+
+class ColorAgreementTests(unittest.TestCase):
+    def test_color_agrees_with_noun_gender(self) -> None:
+        self.assertEqual(_ru_color("navy", "пальто"), "тёмно-синее")
+        self.assertEqual(_ru_color("navy", "брюки"), "тёмно-синие")
+        self.assertEqual(_ru_color("black", "ботинки"), "чёрные")
+        self.assertEqual(_ru_color("white", "кроссовки"), "белые")
+        self.assertEqual(_ru_color("gray", "куртка"), "серая")
+        self.assertEqual(_ru_color("brown", "сумка"), "коричневая")
+        self.assertEqual(_ru_color("camel", "пальто"), "кэмел")
+        self.assertEqual(_ru_color("khaki", "брюки"), "хаки")
+        self.assertEqual(_ru_color("brown", "клатч"), "коричневый")
+        self.assertEqual(_ru_color("brown", "рюкзак"), "коричневый")
+
+    def test_titles_use_neuter_plural_and_feminine_colors(self) -> None:
+        coat = suggest_missing_pieces(
+            {"top"},
+            season="winter",
+            outfit_items=_colored("blue"),
+            wardrobe=_colored("blue"),
+        )
+        self.assertEqual(coat[0]["title"], "Пальто тёмно-синее прямое оверсайз")
+
+        pants = suggest_missing_pieces(
+            {"top"},
+            season="demi",
+            outfit_items=_colored("blue"),
+            wardrobe=_colored("blue"),
+        )
+        self.assertIn("Брюки тёмно-синие прямые", [item["title"] for item in pants])
+
+        gray_items = _colored("camel", "beige", "navy", "cream", "brown", "khaki")
+        jacket = suggest_missing_pieces(
+            {"top", "bottom", "shoes"},
+            season="demi",
+            outfit_items=gray_items,
+            wardrobe=gray_items,
+        )
+        self.assertIn("Куртка серая прямая", [item["title"] for item in jacket])
+
+        black_items = _colored("camel", "beige", "navy", "cream", "brown", "khaki", "gray")
+        boots = suggest_missing_pieces(
+            {"top", "bottom", "outerwear", "headwear"},
+            season="winter",
+            outfit_items=black_items,
+            wardrobe=black_items,
+        )
+        self.assertIn("Ботинки чёрные кожаные", [item["title"] for item in boots])
+
+        white_items = _colored("camel", "beige", "navy", "cream", "brown", "khaki", "gray", "black")
+        sneakers = suggest_missing_pieces(
+            {"top", "bottom", "outerwear"},
+            season="summer",
+            outfit_items=white_items,
+            wardrobe=white_items,
+        )
+        self.assertIn("Кроссовки белые", [item["title"] for item in sneakers])
