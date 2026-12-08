@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>BURO</title>
+    <item>
+      <title>Шоколадное пальто в городском гардеробе</title>
+      <link>https://www.buro247.ru/fashion/coat</link>
+      <pubDate>Mon, 07 Dec 2026 10:00:00 +0000</pubDate>
+      <category>Мода / Вещи</category>
+      <turbo:content><![CDATA[<p>текст без объявленного префикса</p>]]></turbo:content>
+    </item>
+    <item>
+      <title>Мягкий трикотаж и широкие брюки</title>
+      <link>https://www.buro247.ru/news/knit</link>
+      <pubDate>Sun, 06 Dec 2026 10:00:00 +0000</pubDate>
+      <category>Мода / Стиль</category>
+    </item>
+    <item>
+      <title>Лучшие рестораны недели</title>
+      <link>https://www.buro247.ru/food/places</link>
+      <pubDate>Sun, 06 Dec 2026 09:00:00 +0000</pubDate>
+      <category>Еда</category>
+    </item>
+    <item>
+      <title>Старое пальто прошлого месяца</title>
+      <link>https://www.buro247.ru/fashion/old-coat</link>
+      <pubDate>Sun, 01 Nov 2026 10:00:00 +0000</pubDate>
+      <category>Мода</category>
+    </item>
+  </channel>
+</rss>
