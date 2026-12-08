@@ -15,21 +15,14 @@ from config.settings import settings
 from services.payment_service import client_ip_from_headers, handle_yookassa_notification, init_yookassa
 
 
-async def _maybe_set_miniapp_menu(bot: Bot) -> None:
-    """Menu Button только при MINIAPP_ENABLED. Иначе бот не зовёт Telegram."""
-    if not settings.miniapp_enabled:
-        return
-    url = (settings.miniapp_public_url or "").strip()
-    if not url:
-        return
-    from aiogram.types import MenuButtonWebApp, WebAppInfo
+async def _reset_menu_button(bot: Bot) -> None:
+    """Обычное меню команд для всех чатов. Кнопка «Гардероб» сбрасывается после старта."""
+    from aiogram.types import MenuButtonDefault
 
     try:
-        await bot.set_chat_menu_button(
-            menu_button=MenuButtonWebApp(text="Гардероб", web_app=WebAppInfo(url=url)),
-        )
+        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     except Exception:
-        logging.exception("Mini App menu button was not set")
+        logging.exception("Menu button was not reset")
 
 
 async def on_startup(bot: Bot) -> None:
@@ -85,7 +78,7 @@ async def main() -> None:
     bot = create_telegram_bot(tg_token)
     await log_telegram_identity(bot)
     dp: Dispatcher = build_dispatcher()
-    await _maybe_set_miniapp_menu(bot)
+    await _reset_menu_button(bot)
 
     # aiohttp app
     app = web.Application()

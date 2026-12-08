@@ -534,18 +534,29 @@ def _purge_stored_photos(user_id: int, item_ids: list[int]) -> None:
     purge_stored_photos(user_id, item_ids)
 
 
-def _miniapp_button() -> InlineKeyboardButton | None:
-    """Кнопка Mini App только когда её явно включили. Иначе доска как раньше."""
-    from aiogram.types import WebAppInfo
+_WARDROBE_APP_TEXT = "Твой гардероб — в приложении."
 
-    from config.settings import settings
+
+def _wardrobe_app_keyboard() -> InlineKeyboardMarkup | None:
+    """Один вход в Mini App. Пусто, если флаг выключен или адрес не задан — тогда доска в чате."""
+    from aiogram.types import WebAppInfo
 
     if not settings.miniapp_enabled:
         return None
     url = (settings.miniapp_public_url or "").strip()
     if not url:
         return None
-    return InlineKeyboardButton(text="Открыть гардероб", web_app=WebAppInfo(url=url))
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗄 Открыть гардероб", web_app=WebAppInfo(url=url)),
+    ]])
+
+
+async def _answer_wardrobe_app(message: Message) -> bool:
+    keyboard = _wardrobe_app_keyboard()
+    if keyboard is None:
+        return False
+    await message.answer(_WARDROBE_APP_TEXT, reply_markup=keyboard)
+    return True
 
 
 def _tile_photo(user_id: int, item_id: int) -> bytes | None:
@@ -620,9 +631,6 @@ def wardrobe_board_keyboard(
         ])
     rows.append([InlineKeyboardButton(text="Очистить весь гардероб", callback_data="wclear:ask")])
     rows.append([InlineKeyboardButton(text="Силуэт", callback_data="profile:gender")])
-    miniapp = _miniapp_button()
-    if miniapp is not None:
-        rows.append([miniapp])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1520,6 +1528,9 @@ async def upload_photo_prompt(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text.in_({"🗄 Мой гардероб", "👗 Мой гардероб", "🧺 Мой гардероб", "🧺 Гардероб"}))
 async def wardrobe_list(message: Message, state: FSMContext) -> None:
+    if await _answer_wardrobe_app(message):
+        await state.set_state(BotStates.menu)
+        return
     await state.set_state(BotStates.wardrobe_view)
     await _render_wardrobe_overview(message=message, user_id=message.from_user.id)
 
@@ -1735,6 +1746,9 @@ async def action_wardrobe(callback: CallbackQuery, state: FSMContext) -> None:
     except Exception:
         pass
     if not callback.message:
+        return
+    if await _answer_wardrobe_app(callback.message):
+        await state.set_state(BotStates.menu)
         return
     await state.set_state(BotStates.wardrobe_view)
     await _render_wardrobe_overview(message=callback.message, user_id=callback.from_user.id)

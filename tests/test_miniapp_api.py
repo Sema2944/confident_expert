@@ -478,34 +478,22 @@ class OutfitScreenTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MiniappFlagTests(unittest.TestCase):
-    def test_disabled_flag_does_not_change_board_keyboard(self) -> None:
+    def test_board_keyboard_has_no_miniapp_button(self) -> None:
         previous = settings.miniapp_enabled
         try:
-            settings.miniapp_enabled = False
-            keyboard = wardrobe_board_keyboard(
-                category=None,
-                page=0,
-                page_count=1,
-                page_items=[{"id": 5, "display_name": "Шапка"}],
-                selecting=False,
-                selected_ids=set(),
-            )
-            buttons = [button for row in keyboard.inline_keyboard for button in row]
-            self.assertFalse(any(button.web_app for button in buttons))
-            self.assertNotIn("Открыть гардероб", [button.text for button in buttons])
-            settings.miniapp_enabled = True
-            enabled = wardrobe_board_keyboard(
-                category=None,
-                page=0,
-                page_count=1,
-                page_items=[{"id": 5, "display_name": "Шапка"}],
-                selecting=False,
-                selected_ids=set(),
-            )
-            opened = [button for row in enabled.inline_keyboard for button in row if button.web_app]
-            self.assertEqual(len(opened), 1)
-            self.assertEqual(opened[0].text, "Открыть гардероб")
-            self.assertTrue(opened[0].web_app.url.startswith("https://"))
+            for enabled in (False, True):
+                settings.miniapp_enabled = enabled
+                keyboard = wardrobe_board_keyboard(
+                    category=None,
+                    page=0,
+                    page_count=1,
+                    page_items=[{"id": 5, "display_name": "Шапка"}],
+                    selecting=False,
+                    selected_ids=set(),
+                )
+                buttons = [button for row in keyboard.inline_keyboard for button in row]
+                self.assertFalse(any(button.web_app for button in buttons))
+                self.assertNotIn("Открыть гардероб", [button.text for button in buttons])
         finally:
             settings.miniapp_enabled = previous
 
