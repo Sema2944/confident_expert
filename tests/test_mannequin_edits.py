@@ -253,6 +253,36 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(line, prompt)
         self.assertIn(line, edit)
 
+    def test_long_description_keeps_lock_and_color_ban(self) -> None:
+        from services.outfit_visualization_service import (
+            _MAX_PROMPT_LENGTH,
+            _edit_fields,
+            openai_image_payload,
+        )
+
+        line = garment_attribute_line([
+            {
+                "category": "top",
+                "type": "shirt",
+                "primary_color": "olive",
+                "fit_volume": "relaxed",
+            },
+        ])
+        description = "x" * 5000
+        prompt = _build_mannequin_prompt(description, garment_lock=line)
+        edit = _build_edit_prompt(description, ["top", "bottom"], garment_lock=line)
+        for text in (prompt, edit):
+            self.assertLessEqual(len(text), _MAX_PROMPT_LENGTH)
+            self.assertIn(line, text)
+            self.assertIn("Do not change the color", text)
+        payload = openai_image_payload("dall-e-3", prompt)
+        fields = _edit_fields("gpt-image-1", edit)
+        self.assertLessEqual(len(payload["prompt"]), _MAX_PROMPT_LENGTH)
+        self.assertIn(line, payload["prompt"])
+        self.assertIn("Do not change the color", payload["prompt"])
+        self.assertIn(line, fields["prompt"])
+        self.assertIn("Do not change the color", fields["prompt"])
+
     def test_caption_marks_only_the_text_path(self) -> None:
         from services.outfit_visualization_service import MannequinImage
 

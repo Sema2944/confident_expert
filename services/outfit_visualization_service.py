@@ -193,19 +193,43 @@ def _figure_line(gender: str | None) -> str:
     )
 
 
+_PROMPT_BUDGET = 3900  # запас до лимита 4000, чтобы запрет не упирался в обрезку
+
+
+def _fit_with_tail(head: str, description: str, tail: str, budget: int = _PROMPT_BUDGET) -> str:
+    """Хвост (garment lock и запрет) остаётся целиком. Режется только описание."""
+    description = description or ""
+    if len(head) + len(description) + len(tail) <= budget:
+        return head + description + tail
+    room = budget - len(head) - len(tail)
+    if room >= 0:
+        return head + description[:room].rstrip() + tail
+    if len(tail) >= budget:
+        return tail[-budget:]
+    return head[: budget - len(tail)].rstrip() + tail
+
+
+def _lock_tail(garment_lock: str = "") -> str:
+    lock = " ".join((garment_lock or "").split())
+    parts = [lock] if lock else []
+    parts.append(_DO_NOT_CHANGE_GARMENTS)
+    return "\n" + "\n".join(parts)
+
+
 def _build_mannequin_prompt(
     description: str,
     gender: str | None = None,
     garment_lock: str = "",
 ) -> str:
     figure = _figure_line(gender)
-    body = (
+    head = (
         "Professional fashion photography of ONE faceless white fabric-covered mannequin, "
         "one figure, not two, not a pair, standing alone, front view, facing the camera, "
         "on a clean white studio background.\n"
         f"{figure}\n"
         "The mannequin wears this outfit:\n"
-        f"{description}\n\n"
+    )
+    requirements = (
         "Requirements:\n"
         "- One mannequin only, one figure, not two, not a pair, no second figure beside it\n"
         "- Front view only\n"
@@ -217,7 +241,8 @@ def _build_mannequin_prompt(
         "- Clean white background\n"
         "- Photo-realistic quality, fashion catalog style"
     )
-    return _with_garment_lock(body, garment_lock)
+    tail = "\n\n" + _with_garment_lock(requirements, garment_lock)
+    return _fit_with_tail(head, (description or "").strip(), tail)
 
 
 def _build_edit_prompt(
@@ -228,7 +253,7 @@ def _build_edit_prompt(
 ) -> str:
     listed = ", ".join(categories) if categories else "garments"
     figure = _figure_line(gender)
-    prompt = (
+    head = (
         f"The reference images show the exact garments (category: {listed}). "
         "Dress one white faceless mannequin, one figure, not two, not a pair, "
         "front view only, in exactly these garments. "
@@ -238,10 +263,11 @@ def _build_edit_prompt(
         "Clean white background, soft studio light, catalog photo. "
         f"{_MANNEQUIN_FRAME}."
     )
+    tail = _lock_tail(garment_lock)
     hint = (description or "").strip()
-    if hint:
-        prompt = f"{prompt}\n\n{hint}"
-    return _with_garment_lock(prompt, garment_lock)
+    if not hint:
+        return _fit_with_tail(head, "", tail)
+    return _fit_with_tail(head + "\n\n", hint, tail)
 
 
 # ─── Шаг 1: Vision-описание ───────────────────────────────
@@ -340,14 +366,33 @@ async def describe_items_for_mannequin(
 _MAX_PROMPT_LENGTH = 4000  # лимит промпта dall-e-3
 
 
+def _limit_prompt(prompt: str) -> str:
+    """Если промпт длиннее лимита, запрет и строка garment lock остаются."""
+    text = prompt or ""
+    if len(text) <= _MAX_PROMPT_LENGTH:
+        return text
+    logger.warning("Truncating image prompt from %d to %d chars", len(text), _MAX_PROMPT_LENGTH)
+    marker = _DO_NOT_CHANGE_GARMENTS
+    idx = text.rfind(marker)
+    if idx == -1:
+        return text[:_MAX_PROMPT_LENGTH]
+    before = text[:idx].rstrip("\n")
+    newline = before.rfind("\n")
+    lock_line = before[newline + 1:].strip() if before else ""
+    tail = f"{lock_line}\n{text[idx:]}" if lock_line and lock_line not in marker else text[idx:]
+    if len(tail) >= _MAX_PROMPT_LENGTH:
+        return tail[-_MAX_PROMPT_LENGTH:]
+    room = _MAX_PROMPT_LENGTH - len(tail) - 1
+    if room <= 0:
+        return tail[:_MAX_PROMPT_LENGTH]
+    return f"{text[:room].rstrip()}\n{tail}"
+
+
 def openai_image_payload(model: str, prompt: str) -> dict:
     """Параметры images/generations. response_format не передаём: API отвечает 400."""
     name = (model or "").strip()
     kind = name.lower()
-    text = prompt
-    if len(text) > _MAX_PROMPT_LENGTH:
-        logger.warning("Truncating image prompt from %d to %d chars", len(text), _MAX_PROMPT_LENGTH)
-        text = text[:_MAX_PROMPT_LENGTH]
+    text = _limit_prompt(prompt)
     if "flux" in kind:
         return {
             "model": name,
@@ -542,7 +587,7 @@ def _should_retry_edits_with_collage(status: int, text: str) -> bool:
 
 
 def _edit_fields(model: str, prompt: str) -> dict[str, str]:
-    text = prompt if len(prompt) <= _MAX_PROMPT_LENGTH else prompt[:_MAX_PROMPT_LENGTH]
+    text = _limit_prompt(prompt)
     kind = (model or "").lower()
     fields = {"model": (model or "").strip(), "prompt": text, "n": "1"}
     if "flux" in kind:
