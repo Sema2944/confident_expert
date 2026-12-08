@@ -330,7 +330,8 @@ async def save_outfit(*, platform: str, user_id: int, outfit_id: str) -> dict:
 
 
 async def outfit_gaps(*, platform: str, user_id: int, outfit_id: str) -> dict:
-    from bot.storage import get_user_gender
+    from bot.routers.outfits import _items_from_payload
+    from bot.storage import get_items, get_user_gender
 
     found = find_outfit(platform, user_id, outfit_id)
     if found is None:
@@ -339,11 +340,19 @@ async def outfit_gaps(*, platform: str, user_id: int, outfit_id: str) -> dict:
     gender = await get_user_gender(user_id)
     fit = gender if gender in {"male", "female"} else None
     slots = set(shown.items_details or {}) or set(shown.items_payload or {})
+    try:
+        wardrobe = await get_items(user_id)
+    except Exception:
+        logger.exception("Failed to load wardrobe for gaps")
+        wardrobe = []
     suggestions = suggest_missing_pieces(
         slots,
         issues=list(shown.issues or []),
         season=bundle.season,
         gender=fit,
+        outfit_items=_items_from_payload(wardrobe, shown.items_payload or {}),
+        wardrobe=wardrobe,
+        occasion=bundle.occasion,
     )
     rows = []
     for item in suggestions:

@@ -1740,13 +1740,24 @@ async def outfit_gaps(callback: CallbackQuery, state: FSMContext) -> None:
         return
     chosen = multi[number - 1] or {}
     details = chosen.get("items_details") or {}
-    slots = set(details) or set((chosen.get("items_payload") or {}))
+    payload = chosen.get("items_payload") or {}
+    slots = set(details) or set(payload)
     gender = await _viewer_gender(state, callback.from_user.id)
+    wardrobe: list[dict] = []
+    actor = _actor_from(getattr(getattr(callback, "from_user", None), "id", None))
+    if actor:
+        try:
+            wardrobe = await get_items(actor)
+        except Exception:
+            logging.exception("Failed to load wardrobe for gaps")
     suggestions = suggest_missing_pieces(
         slots,
         issues=list(chosen.get("issues") or []),
         season=data.get("last_season"),
         gender=gender if gender in ("male", "female") else None,
+        outfit_items=_items_from_payload(wardrobe, payload),
+        wardrobe=wardrobe,
+        occasion=data.get("last_occasion_code"),
     )
     await callback.message.answer("Вот чего этому образу не хватает:")
     for item in suggestions:
