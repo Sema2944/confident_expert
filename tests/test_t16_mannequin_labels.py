@@ -22,8 +22,9 @@ class MannequinButtonTests(unittest.TestCase):
     def test_choice_keyboard_mannequin_buttons(self) -> None:
         buttons = {b.callback_data: b.text for b in _buttons(outfit_choice_keyboard(3))}
         for i in (1, 2, 3):
-            self.assertEqual(buttons[f"outfit:visualize:{i}"], f"На манекене {i}")
-            self.assertIn(f"outfit:pick:{i}", buttons)
+            self.assertEqual(buttons[f"outfit:visualize:{i}"], f"🧍 {i}")
+            self.assertEqual(buttons[f"outfit:pick:{i}"], f"💾 {i}")
+            self.assertEqual(buttons[f"outfit:gaps:{i}"], f"🛍 {i}")
             self.assertNotIn("👗", buttons[f"outfit:visualize:{i}"])
 
 
@@ -62,7 +63,7 @@ class BuyAndHistoryTests(unittest.IsolatedAsyncioTestCase):
         })
         await outfits.buy_outfit(callback, state)
         texts = [call.args[0] for call in callback.message.answer.await_args_list if call.args]
-        self.assertTrue(any("Чего не хватает" in text for text in texts))
+        self.assertTrue(any("🛍" in text for text in texts))
         self.assertFalse(any("Синие джинсы" in text or "женский" in text.lower() for text in texts))
         self.assertFalse(any("Unknown" in text or " top" in text for text in texts))
 

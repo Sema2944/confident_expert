@@ -11,13 +11,10 @@ from services.outfit_generation_service import OutfitResult
 class OutfitHintTests(unittest.TestCase):
     def test_several_outfits_hint_names_the_buttons(self) -> None:
         text = outfit_choice_hint(3)
+        self.assertEqual(text, "💾 сохранить · 🧍 на манекене · 🛍 чего не хватает")
+        self.assertEqual(outfit_choice_hint(1), text)
         self.assertNotIn("Цифра", text)
-        self.assertIn("Нажми", text)
-        self.assertIn("«Сохранить 1»", text)
-        self.assertIn("«На манекене 1»", text)
-        single = outfit_choice_hint(1)
-        self.assertIn("«Сохранить»", single)
-        self.assertNotIn("Сохранить 1", single)
+        self.assertNotIn("Сохранить", text)
 
 
 class ShownOutfitNumberTests(unittest.IsolatedAsyncioTestCase):
@@ -64,18 +61,27 @@ class ShownOutfitNumberTests(unittest.IsolatedAsyncioTestCase):
 
         markup = None
         labels: list[str] = []
+        callbacks: list[str] = []
         for call in message.answer.await_args_list:
             candidate = call.kwargs.get("reply_markup")
             if candidate is None:
                 continue
-            found = [button.text for row in candidate.inline_keyboard for button in row]
-            if any(text.startswith("Сохранить") for text in found):
+            found = [button for row in candidate.inline_keyboard for button in row]
+            if any((button.callback_data or "").startswith("outfit:pick:") for button in found):
                 markup = candidate
-                labels = found
+                labels = [button.text for button in found]
+                callbacks = [button.callback_data for button in found]
         self.assertIsNotNone(markup)
-        self.assertIn("Сохранить 1", labels)
-        self.assertIn("Сохранить 2", labels)
-        self.assertNotIn("Сохранить 3", labels)
+        self.assertIn("💾 1", labels)
+        self.assertIn("💾 2", labels)
+        self.assertIn("🧍 1", labels)
+        self.assertIn("🛍 2", labels)
+        self.assertNotIn("💾 3", labels)
+        self.assertIn("outfit:pick:1", callbacks)
+        self.assertIn("outfit:pick:2", callbacks)
+        self.assertIn("outfit:visualize:1", callbacks)
+        self.assertIn("outfit:gaps:2", callbacks)
+        self.assertIn("outfit:change_base", callbacks)
         saved = state.update_data.await_args_list[0].kwargs["multi_outfits"]
         self.assertEqual(
             [row["items_payload"] for row in saved],

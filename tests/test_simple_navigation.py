@@ -110,19 +110,19 @@ class MenuKeyboardTests(unittest.TestCase):
     def test_buy_buttons_are_explicit_and_reroll_keeps_callback(self) -> None:
         buttons = [button for row in outfit_choice_keyboard(3).inline_keyboard for button in row]
         by_data = {button.callback_data: button.text for button in buttons}
-        self.assertEqual(by_data["outfit:pick:1"], "Сохранить 1")
-        self.assertEqual(by_data["outfit:visualize:1"], "На манекене 1")
-        self.assertEqual(by_data["outfit:gaps:1"], "Чего не хватает 1")
-        self.assertEqual(by_data["outfit:gaps:3"], "Чего не хватает 3")
+        self.assertEqual(by_data["outfit:pick:1"], "💾 1")
+        self.assertEqual(by_data["outfit:visualize:1"], "🧍 1")
+        self.assertEqual(by_data["outfit:gaps:1"], "🛍 1")
+        self.assertEqual(by_data["outfit:gaps:3"], "🛍 3")
         self.assertNotIn("outfit:buy", by_data)
         self.assertNotIn("outfit:buy:1", by_data)
         self.assertEqual(by_data["outfit:change_base"], "🔄 Подобрать другие")
         self.assertNotIn("🏠 Меню", [button.text for button in buttons])
         self.assertTrue(all("👗" not in button.text for button in buttons))
         single = {button.callback_data: button.text for row in outfit_choice_keyboard(1).inline_keyboard for button in row}
-        self.assertEqual(single["outfit:pick:1"], "Сохранить")
-        self.assertEqual(single["outfit:visualize:1"], "На манекене")
-        self.assertEqual(single["outfit:gaps:1"], "Чего не хватает")
+        self.assertEqual(single["outfit:pick:1"], "💾")
+        self.assertEqual(single["outfit:visualize:1"], "🧍")
+        self.assertEqual(single["outfit:gaps:1"], "🛍")
 
     def test_item_card_can_build_outfit_from_this_item(self) -> None:
         buttons = [button for row in _item_detail_keyboard(4).inline_keyboard for button in row]
@@ -287,7 +287,7 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
         ])
         await buy_outfit_number(callback, state)
         joined = "\n".join(_texts(callback.message))
-        self.assertIn("Чего не хватает", joined)
+        self.assertIn("🛍", joined)
         self.assertNotIn("Белая рубашка", joined)
         self.assertNotIn("Купить", joined)
         self.assertNotIn("женский", joined.lower())
@@ -298,7 +298,7 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
         state = _State(multi_outfits=[{}, {}, {}], picked_outfit_index=None)
         await buy_outfit(callback, state)
         text = _texts(callback.message)[0]
-        self.assertIn("Чего не хватает", text)
+        self.assertIn("🛍", text)
         self.assertNotIn("Купить", text)
 
     async def test_generation_increments_before_another_free_outfit(self) -> None:
