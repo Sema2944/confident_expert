@@ -229,6 +229,7 @@ async def build_outfits(
         user_id=user_id,
         base_is_auto=base_is_auto,
         viewer_gender=fit,
+        bot=bot,
     )
     if not outfits:
         return {"status": 400, "error": "Не получилось показать образы. Попробуй ещё раз чуть позже."}

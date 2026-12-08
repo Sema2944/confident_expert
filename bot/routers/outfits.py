@@ -290,6 +290,7 @@ async def _generate_and_show_outfit(
         count=count,
         user_id=user_id,
         viewer_gender=_fit_gender(await _viewer_gender(state, user_id)),
+        bot=message.bot,
     )
 
     if not outfits:
@@ -1378,6 +1379,7 @@ async def _generate_and_show_multi_outfits(
         user_id=user_id,
         base_is_auto=base_is_auto,
         viewer_gender=_fit_gender(await _viewer_gender(state, user_id)),
+        bot=message.bot,
     )
 
     if not outfits:

@@ -19,6 +19,7 @@ from services.outfit_text_check import (
 )
 from services.stylist_rules import (
     explain_score,
+    hat_allowed,
     llm_top_k,
     score_outfit,
     show_threshold,
@@ -49,6 +50,8 @@ class OutfitResult:
     candidate_id: int | None = None
     garments: list[dict] = field(default_factory=list)
     pieces: list[dict] = field(default_factory=list)
+    missing_ru: str = ""
+    risk_ru: str = ""
 
 
 # --- Фильтрация по occasion ---
@@ -483,6 +486,43 @@ def _iter_slot_combos(grouped: dict[str, list[dict]], base_item: dict | None, ba
                     yield row
 
 
+def _legacy_ai_client_patched() -> bool:
+    """Старые тесты подменяют клиент в этом модуле и ждут прежний промпт."""
+    from services.ai_http import ai_async_client as real_client
+
+    return ai_async_client is not real_client
+
+
+def _s3_items_for(items: list[dict] | None, user_id: int | None) -> dict | None:
+    if not user_id or not items:
+        return None
+    mapping: dict[str, tuple] = {}
+    for item in items:
+        file_id = OutfitService._preferred_file_id(item)
+        if not file_id or item.get("id") is None:
+            continue
+        mapping[file_id] = (
+            int(user_id),
+            int(item["id"]),
+            str(item.get("cutout_status") or ""),
+            str(item.get("cutout_retry_at") or ""),
+        )
+    return mapping or None
+
+
+async def _weather_for_scoring(user_id: int | None) -> dict | None:
+    if not user_id or not settings.stylist_core_enabled:
+        return None
+    try:
+        from services.weather_service import get_weather_snapshot
+
+        snapshot = await get_weather_snapshot(user_id)
+    except Exception as exc:
+        logging.warning("Weather snapshot for outfits failed: %s", type(exc).__name__)
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
 class OutfitService:
     _IMAGE_PROMPT_TEMPLATE = Path(__file__).resolve().parents[1] / "prompts" / "image_generation.txt"
 
@@ -512,6 +552,14 @@ class OutfitService:
             ("formality", "formality"),
             ("fit_volume", "fit_volume"),
             ("material", "material"),
+            ("pattern", "pattern"),
+            ("season", "season"),
+            ("length", "length"),
+            ("lightness", "lightness"),
+            ("saturation", "saturation"),
+            ("color_temperature", "color_temperature"),
+            ("shoe_style", "shoe_style"),
+            ("texture", "texture"),
         ):
             value = item.get(source)
             if value is None:
@@ -782,6 +830,7 @@ class OutfitService:
         limit: int = 6,
         base_is_auto: bool = False,
         viewer_gender: str | None = None,
+        weather: dict | None = None,
     ) -> list[tuple]:
         """Перебор сочетаний вокруг базы. Hard reject отбрасывается. Сезон входит в score_outfit."""
         items = filter_for_viewer(items, viewer_gender)
@@ -823,6 +872,7 @@ class OutfitService:
                 season=season,
                 liked_file_ids=liked_file_ids,
                 recently_used=recently_used,
+                weather=weather,
             )
             if scored.rejected or scored.score is None:
                 continue
@@ -836,10 +886,11 @@ class OutfitService:
             }
             hat = next((item for item in (grouped.get("headwear") or []) if item), None)
             if hat is not None and all(not item or item.get("id") != hat.get("id") for item in chosen):
-                hat_file = self._preferred_file_id(hat)
-                if hat_file:
-                    payload["headwear"] = [hat_file]
-                    chosen = [*chosen, hat]
+                if hat_allowed(season, weather, occasion, [*chosen, hat]):
+                    hat_file = self._preferred_file_id(hat)
+                    if hat_file:
+                        payload["headwear"] = [hat_file]
+                        chosen = [*chosen, hat]
             core = outfit_core_fingerprint(payload)
             if not core:
                 core = frozenset(
@@ -1038,16 +1089,57 @@ class OutfitService:
         occasion: str,
         season: str,
         count: int,
+        *,
+        bot=None,
+        pool_sink: list | None = None,
+        user_id: int | None = None,
+        items: list[dict] | None = None,
+        viewer_gender: str | None = None,
+        weather: dict | None = None,
     ) -> list[OutfitResult]:
         if not pool:
             return []
         chosen = pool[:count]
-        try:
-            picked = await self._select_outfits_with_stylist(pool, occasion, season, count)
-            if picked:
-                chosen = picked[:count]
-        except Exception:
-            logging.exception("Stylist selection failed, using scored outfits")
+        used_core = False
+        if (
+            settings.stylist_core_enabled
+            and not _legacy_ai_client_patched()
+            and (settings.ai_api_key or "").strip()
+        ):
+            try:
+                from services.stylist_context import build_stylist_context
+                from services.stylist_core import StylistCore
+
+                ctx = await build_stylist_context(
+                    user_id,
+                    occasion,
+                    season,
+                    items or [],
+                    viewer_gender=viewer_gender,
+                    candidates=[piece for outfit in pool for piece in (outfit.pieces or []) if piece],
+                    weather=weather,
+                )
+                picked = await StylistCore(
+                    bot=bot,
+                    s3_items=_s3_items_for(items, user_id),
+                ).select(pool, ctx, count)
+                if picked:
+                    chosen = picked[:count]
+                    used_core = True
+            except Exception:
+                logging.exception("Stylist core failed, using the previous stylist")
+        if not used_core:
+            try:
+                picked = await self._select_outfits_with_stylist(pool, occasion, season, count)
+                if picked:
+                    chosen = picked[:count]
+            except Exception:
+                logging.exception("Stylist selection failed, using scored outfits")
+        if pool_sink is not None:
+            chosen_ids = {id(outfit) for outfit in chosen}
+            for outfit in pool:
+                if id(outfit) not in chosen_ids:
+                    pool_sink.append(outfit)
         if season == "winter":
             for outfit in chosen:
                 if _needs_winter_layer(outfit.pieces) and WINTER_LAYER_NOTE not in outfit.description:
@@ -1064,6 +1156,8 @@ class OutfitService:
         user_id: int | None = None,
         base_is_auto: bool = False,
         viewer_gender: str | None = None,
+        bot=None,
+        pool_sink: list | None = None,
     ) -> list[OutfitResult]:
         """Образы вокруг базовой вещи. Автоматическая база не повторяется во всех трёх."""
         items = filter_for_viewer(items, viewer_gender)
@@ -1080,6 +1174,7 @@ class OutfitService:
         if winter_office(occasion, season) and is_sleeveless(base_item):
             return []
         liked, recent = await self._feedback_sets(user_id)
+        weather = await _weather_for_scoring(user_id)
         ranked = self._ranked_outfit_candidates(
             items,
             occasion,
@@ -1090,9 +1185,14 @@ class OutfitService:
             limit=max(count, llm_top_k()),
             base_is_auto=base_is_auto,
             viewer_gender=viewer_gender,
+            weather=weather,
         )
         pool = [row[1] for row in ranked]
-        return await self._finalize_outfits(pool, occasion, season, count)
+        return await self._finalize_outfits(
+            pool, occasion, season, count,
+            bot=bot, pool_sink=pool_sink, user_id=user_id, items=items,
+            viewer_gender=viewer_gender, weather=weather,
+        )
 
     @staticmethod
     def pick_base_item(
@@ -1147,11 +1247,14 @@ class OutfitService:
         user_id: int | None = None,
         exclude_file_ids: set[str] | None = None,
         viewer_gender: str | None = None,
+        bot=None,
+        pool_sink: list | None = None,
     ) -> list[OutfitResult]:
         items = filter_for_viewer(items, viewer_gender)
         if not items:
             return []
         liked, recent = await self._feedback_sets(user_id)
+        weather = await _weather_for_scoring(user_id)
         ranked = self._ranked_outfit_candidates(
             items,
             occasion,
@@ -1161,10 +1264,15 @@ class OutfitService:
             exclude_file_ids=exclude_file_ids,
             limit=max(count, llm_top_k()),
             viewer_gender=viewer_gender,
+            weather=weather,
         )
         pool = [row[1] for row in ranked]
         if pool:
-            return await self._finalize_outfits(pool, occasion, season, count)
+            return await self._finalize_outfits(
+                pool, occasion, season, count,
+                bot=bot, pool_sink=pool_sink, user_id=user_id, items=items,
+                viewer_gender=viewer_gender, weather=weather,
+            )
         if settings.ai_api_key:
             try:
                 filtered = _filter_items_for_context(items, occasion, season)

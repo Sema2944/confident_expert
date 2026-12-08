@@ -272,6 +272,7 @@ async def _send_morning_outfits(bot: Bot, current_hour: int | None = None) -> No
             season, weather_msg = await detect_season_for_user(user_id)
             outfits = await outfit_svc.generate_outfits(
                 items=items, occasion="casual", season=season, count=1, user_id=user_id,
+                bot=bot,
             )
             if not outfits:
                 continue
