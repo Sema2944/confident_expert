@@ -687,6 +687,26 @@ async def get_liked_items(user_id: int) -> list[str]:
     return file_ids
 
 
+async def get_rejected_items(user_id: int, limit: int = 20) -> list[str]:
+    """File id вещей из отказов (action = reroll). Только чтение, схема не меняется."""
+    safe_limit = max(1, min(int(limit), 100))
+    async with _connect() as db:
+        rows = await db.fetch(
+            f"SELECT items_json FROM outfit_feedback "
+            f"WHERE user_id = {_ph(1)} AND action = 'reroll' "
+            f"ORDER BY created_at DESC LIMIT {_ph(2)}",
+            (user_id, safe_limit),
+        )
+
+    file_ids: list[str] = []
+    for row in rows:
+        items = json.loads(row["items_json"])
+        for fids in items.values():
+            if isinstance(fids, list):
+                file_ids.extend(fids)
+    return file_ids
+
+
 # ─── Wardrobe Items ──────────────────────────────────────────────
 
 _ITEM_COLS = "id, category, telegram_file_id, processed_file_id, display_name, metadata_json, price, created_at, photo_url"
