@@ -132,7 +132,8 @@ class MenuKeyboardTests(unittest.TestCase):
 
 
 class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_user_sees_fixed_text_and_admin_sees_only_the_name(self) -> None:
+    async def test_user_sees_fixed_text_and_admin_sees_no_exception_name(self) -> None:
+        """Раньше админ видел имя RuntimeError. Теперь имя исключения только в логе."""
         message = AsyncMock()
         event = SimpleNamespace(
             update=SimpleNamespace(message=message, callback_query=None, edited_message=None),
@@ -149,8 +150,31 @@ class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SECRET_LEAK_TEXT", message.answer.await_args.args[0])
         self.assertNotIn("RuntimeError", message.answer.await_args.args[0])
         admin_text = notify.await_args.args[1]
-        self.assertIn("RuntimeError", admin_text)
+        self.assertNotIn("RuntimeError", admin_text)
         self.assertNotIn("SECRET_LEAK_TEXT", admin_text)
+        self.assertIn("подробности в логе", admin_text)
+
+    async def test_proxy_timeout_name_stays_out_of_chat(self) -> None:
+        from python_socks import ProxyTimeoutError
+
+        message = AsyncMock()
+        event = SimpleNamespace(
+            update=SimpleNamespace(message=message, callback_query=None, edited_message=None),
+            exception=ProxyTimeoutError("proxy timed out"),
+        )
+        bot = AsyncMock()
+        notify = AsyncMock()
+        with patch("bot.storage.increment_daily_stat", new=AsyncMock()), patch(
+            "services.admin_notify_service.AdminNotifyService.notify",
+            new=notify,
+        ):
+            await global_error_handler(event, bot)
+        user_text = message.answer.await_args.args[0]
+        admin_text = notify.await_args.args[1]
+        self.assertNotIn("ProxyTimeoutError", user_text)
+        self.assertNotIn("ProxyTimeoutError", admin_text)
+        self.assertIn("медленно", user_text)
+        self.assertIn("подробности в логе", admin_text)
 
 
 class StartAndCityTests(unittest.IsolatedAsyncioTestCase):

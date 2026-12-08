@@ -14,7 +14,8 @@ logger = logging.getLogger(__name__)
 # Таймаут чтения, обрыв после отправки, 429 и 5xx сюда не входят.
 CONNECT_ERRORS = (ProxyTimeoutError, ProxyConnectionError, httpx.ConnectError, httpx.ConnectTimeout)
 CONNECT_RETRIES = 2
-CONNECT_RETRY_PAUSE = 0.4
+# Растущая пауза: первая повторная попытка через 1 с, вторая через 3 с.
+CONNECT_RETRY_PAUSES = (1.0, 3.0)
 
 
 class ConnectRetryTransport(httpx.AsyncBaseTransport):
@@ -24,11 +25,21 @@ class ConnectRetryTransport(httpx.AsyncBaseTransport):
         self,
         inner: httpx.AsyncBaseTransport,
         retries: int = CONNECT_RETRIES,
-        pause: float = CONNECT_RETRY_PAUSE,
+        pause: float | tuple[float, ...] = CONNECT_RETRY_PAUSES,
     ) -> None:
         self.inner = inner
         self.retries = retries
         self.pause = pause
+
+    def _pause_for(self, attempt: int) -> float:
+        pause = self.pause
+        if isinstance(pause, (int, float)):
+            return float(pause)
+        pauses = tuple(pause)
+        if not pauses:
+            return 0.0
+        index = min(max(attempt - 1, 0), len(pauses) - 1)
+        return float(pauses[index])
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         attempt = 0
@@ -46,7 +57,7 @@ class ConnectRetryTransport(httpx.AsyncBaseTransport):
                     attempt,
                     self.retries,
                 )
-                await asyncio.sleep(self.pause)
+                await asyncio.sleep(self._pause_for(attempt))
 
     async def aclose(self) -> None:
         await self.inner.aclose()

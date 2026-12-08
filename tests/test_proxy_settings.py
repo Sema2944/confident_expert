@@ -172,3 +172,58 @@ def test_silent_proxy_hits_connect_timeout_not_read_timeout(monkeypatch):
     elapsed = asyncio.run(scenario())
     assert accepted == 3
     assert elapsed < 10
+
+
+def test_connect_retry_pause_grows():
+    transport = ConnectRetryTransport(_FakeInner([httpx.Response(200)]))
+    assert transport._pause_for(1) == 1
+    assert transport._pause_for(2) == 3
+
+
+def test_photo_send_retries_one_proxy_timeout(monkeypatch):
+    from bot.utils.retry import safe_answer_photo
+
+    calls = {"n": 0}
+
+    async def answer_photo(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ProxyTimeoutError("once")
+        return "sent"
+
+    target = type("Target", (), {})()
+    target.answer_photo = answer_photo
+
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("bot.utils.retry.asyncio.sleep", no_sleep)
+    result = asyncio.run(safe_answer_photo(target, photo=b"x"))
+    assert result == "sent"
+    assert calls["n"] == 2
+
+
+def test_send_logs_error_when_every_attempt_fails(monkeypatch, caplog):
+    import logging
+
+    from bot.utils.retry import safe_answer
+
+    calls = {"n": 0}
+
+    async def answer(text, **kwargs):
+        calls["n"] += 1
+        raise ProxyTimeoutError("full proxy failure")
+
+    target = type("Target", (), {})()
+    target.answer = answer
+
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("bot.utils.retry.asyncio.sleep", no_sleep)
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(ProxyTimeoutError):
+            asyncio.run(safe_answer(target, "Сервис отвечает медленно, попробуй ещё раз через минуту"))
+    assert calls["n"] == 3
+    assert "full proxy failure" in caplog.text
+    assert "ProxyTimeoutError" not in "Сервис отвечает медленно, попробуй ещё раз через минуту"

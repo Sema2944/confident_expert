@@ -6,6 +6,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import ErrorEvent
 
 from bot.navigation import USER_ERROR_TEXT
+from bot.utils.retry import safe_answer
 
 from aiogram import F, Router
 from aiogram.filters import StateFilter
@@ -76,14 +77,17 @@ def build_dispatcher(storage=None) -> Dispatcher:
 
 
 async def global_error_handler(event: ErrorEvent, bot: Bot) -> None:
-    """Пользователю — короткая фраза. Имя исключения — в лог и коротко админу."""
+    """Пользователю и админу — короткая фраза. Имя исключения и traceback только в лог."""
     name = type(event.exception).__name__
     logging.exception("Unhandled error: %s", name)
     try:
         from services.admin_notify_service import AdminNotifyService
         from bot.storage import increment_daily_stat
         await increment_daily_stat("errors_count")
-        await AdminNotifyService.notify(bot, f"🔴 <b>Ошибка</b>\n{name}")
+        await AdminNotifyService.notify(
+            bot,
+            "⚠️ Сбой: сервис отвечал медленно (подробности в логе)",
+        )
     except Exception:
         logging.exception("Failed to notify admin about %s", name)
     await _reply_user_error(event)
@@ -94,12 +98,12 @@ async def _reply_user_error(event: ErrorEvent) -> None:
     try:
         message = getattr(update, "message", None)
         if message is not None:
-            await message.answer(USER_ERROR_TEXT)
+            await safe_answer(message, USER_ERROR_TEXT)
             return
         callback = getattr(update, "callback_query", None)
         if callback is not None:
             if callback.message is not None:
-                await callback.message.answer(USER_ERROR_TEXT)
+                await safe_answer(callback.message, USER_ERROR_TEXT)
             try:
                 await callback.answer()
             except Exception:
@@ -107,7 +111,7 @@ async def _reply_user_error(event: ErrorEvent) -> None:
             return
         edited = getattr(update, "edited_message", None)
         if edited is not None:
-            await edited.answer(USER_ERROR_TEXT)
+            await safe_answer(edited, USER_ERROR_TEXT)
     except Exception:
         logging.exception("Failed to send error notice to user")
 
