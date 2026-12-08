@@ -150,6 +150,7 @@ async def main() -> None:
 
     app.router.add_post("/yookassa/webhook", yookassa_webhook)
 
+    # Пути /miniapp добавляются только при MINIAPP_ENABLED, см. register_miniapp.
     from miniapp.server import register_miniapp
     register_miniapp(app, bot=bot)
 

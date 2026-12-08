@@ -33,8 +33,56 @@
     return "вещей";
   }
 
-  function photoUrl(itemId) {
-    return "/miniapp/api/photos/items/" + itemId + "?t=" + encodeURIComponent(state.token);
+  function releasePhotos(root) {
+    (root || app).querySelectorAll("img[data-object-url]").forEach(function (img) {
+      const objectUrl = img.getAttribute("data-object-url");
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      img.removeAttribute("data-object-url");
+    });
+  }
+
+  function bindPhoto(img, url) {
+    const serial = String(Number(img.getAttribute("data-serial") || "0") + 1);
+    img.setAttribute("data-serial", serial);
+    const previous = img.getAttribute("data-object-url");
+    if (previous) {
+      URL.revokeObjectURL(previous);
+      img.removeAttribute("data-object-url");
+    }
+    img.removeAttribute("src");
+    img.classList.add("pending");
+    img.classList.remove("failed");
+    fetch(url, { headers: { Authorization: "Bearer " + state.token } })
+      .then(function (response) {
+        if (!response.ok) throw new Error("image");
+        return response.blob();
+      })
+      .then(function (blob) {
+        if (!img.isConnected || img.getAttribute("data-serial") !== serial) return;
+        const objectUrl = URL.createObjectURL(blob);
+        img.setAttribute("data-object-url", objectUrl);
+        img.src = objectUrl;
+        img.classList.remove("pending");
+      })
+      .catch(function () {
+        if (!img.isConnected || img.getAttribute("data-serial") !== serial) return;
+        img.classList.remove("pending");
+        img.classList.add("failed");
+        img.removeAttribute("src");
+      });
+  }
+
+  function hydratePhotos(root) {
+    (root || app).querySelectorAll("img[data-photo]").forEach(function (img) {
+      const url = img.getAttribute("data-photo");
+      if (url) bindPhoto(img, url);
+    });
+  }
+
+  function paint(html) {
+    releasePhotos(app);
+    app.innerHTML = html;
+    hydratePhotos(app);
   }
 
   async function api(path, options) {
@@ -93,7 +141,7 @@
     const tiles = state.items.map(function (item) {
       const on = state.selected.has(item.id) ? " on" : "";
       const mark = state.selecting ? '<span class="mark"></span>' : "";
-      return '<button type="button" class="tile' + on + '" data-id="' + item.id + '"><img alt="" src="' + photoUrl(item.id) + '">' + mark + "</button>";
+      return '<button type="button" class="tile' + on + '" data-id="' + item.id + '"><img alt="" class="pending" data-photo="/miniapp/api/photos/items/' + item.id + '">' + mark + "</button>";
     }).join("");
     const empty = state.items.length ? "" : '<p class="muted">В этом разделе пусто.</p>';
     const selectLabel = state.selecting ? "Готово" : "Выбрать";
@@ -101,7 +149,7 @@
     const deleteSelected = state.selecting
       ? '<button type="button" class="danger" id="delete-selected" ' + (selectedCount ? "" : "disabled") + ">Удалить выбранные (" + selectedCount + ")</button>"
       : "";
-    app.innerHTML =
+    paint(
       '<div class="chips">' + chips + "</div>" +
       empty +
       '<div class="grid">' + tiles + "</div>" +
@@ -111,26 +159,26 @@
       deleteSelected +
       '<button type="button" class="danger" id="clear-all">Очистить весь гардероб</button>' +
       '<button type="button" class="ghost" id="open-capsules">Капсулы</button>' +
-      "</div>";
+      "</div>");
   }
 
   function renderItem() {
     state.screen = "item";
     const item = state.item;
     setTitle(item.title || "Вещь");
-    app.innerHTML =
-      '<div class="hero"><img alt="" src="' + photoUrl(item.id) + '"></div>' +
+    paint(
+      '<div class="hero"><img alt="" class="pending" data-photo="/miniapp/api/photos/items/' + item.id + '"></div>' +
       '<p class="caption">' + escapeText(item.caption || "") + "</p>" +
       '<div class="actions">' +
       '<button type="button" class="primary" id="outfit-from-item">Собрать образ с этой вещью</button>' +
       '<button type="button" class="danger" id="delete-item">Удалить</button>' +
-      "</div>";
+      "</div>");
   }
 
   function renderOccasions() {
     state.screen = "occasions";
     setTitle("Повод");
-    app.innerHTML = '<p class="muted">Куда ты сегодня идёшь?</p><div class="actions" id="occasion-list"></div>';
+    paint('<p class="muted">Куда ты сегодня идёшь?</p><div class="actions" id="occasion-list"></div>');
   }
 
   function renderGender(payload) {
@@ -139,7 +187,7 @@
     const buttons = (payload.options || []).map(function (option) {
       return '<button type="button" class="primary" data-gender="' + option.code + '">' + option.label + "</button>";
     }).join("");
-    app.innerHTML = '<p class="caption">' + escapeText(payload.question || "") + '</p><div class="actions">' + buttons + "</div>";
+    paint('<p class="caption">' + escapeText(payload.question || "") + '</p><div class="actions">' + buttons + "</div>");
   }
 
   function renderOutfits(payload) {
@@ -149,7 +197,7 @@
     if (state.index >= state.outfits.length) state.index = 0;
     const current = state.outfits[state.index];
     if (!current) {
-      app.innerHTML = '<p class="muted">' + escapeText(payload.error || "Не получилось показать образы.") + "</p>";
+      paint('<p class="muted">' + escapeText(payload.error || "Не получилось показать образы.") + "</p>");
       setTitle("Образ");
       return;
     }
@@ -161,8 +209,8 @@
       return '<p class="note">' + escapeText(note) + "</p>";
     }).join("");
     const mannequin = state.mannequinNote ? '<p class="note">' + escapeText(state.mannequinNote) + "</p>" : "";
-    app.innerHTML =
-      '<div class="outfit"><div class="swipe" id="swipe"><img alt="" src="/miniapp/api/outfits/' + current.outfit_id + '/image?t=' + encodeURIComponent(state.token) + '"></div>' +
+    paint(
+      '<div class="outfit"><div class="swipe" id="swipe"><img alt="" class="pending" data-photo="/miniapp/api/outfits/' + current.outfit_id + '/image"></div>' +
       '<div class="dots">' + dots + "</div>" +
       '<p class="caption">' + escapeText(current.description || "") + "</p></div>" +
       notes + mannequin +
@@ -171,7 +219,7 @@
       '<button type="button" class="ghost" id="mannequin">На манекене</button>' +
       '<button type="button" class="ghost" id="gaps">Чего не хватает</button>' +
       '<button type="button" class="ghost" id="other">Подобрать другие</button>' +
-      "</div>";
+      "</div>");
     const swipe = document.getElementById("swipe");
     let startX = 0;
     swipe.addEventListener("touchstart", function (event) { startX = event.touches[0].clientX; }, { passive: true });
@@ -183,7 +231,7 @@
   }
 
   function renderMessage(text, extra) {
-    app.innerHTML = '<p class="caption">' + escapeText(text) + "</p>" + (extra || "");
+    paint('<p class="caption">' + escapeText(text) + "</p>" + (extra || ""));
   }
 
   function escapeText(value) {
@@ -285,12 +333,12 @@
       renderMessage("Капсул пока нет.");
       return;
     }
-    app.innerHTML = rows.map(function (capsule) {
+    paint(rows.map(function (capsule) {
       return '<article class="card" data-capsule="' + capsule.id + '">' +
-        '<img alt="" src="/miniapp/api/capsules/' + capsule.id + '/collage?t=' + encodeURIComponent(state.token) + '">' +
+        '<img alt="" class="pending" data-photo="/miniapp/api/capsules/' + capsule.id + '/collage">' +
         '<div class="actions"><p>' + escapeText(capsule.name) + "</p>" +
         '<button type="button" class="primary" data-capsule-outfit="' + capsule.id + '">Собрать образ из этой капсулы</button></div></article>';
-    }).join("");
+    }).join(""));
   }
 
   back.onclick = function () {
@@ -464,10 +512,10 @@
       state.screen = "outfits";
       setTitle("На манекене");
       const improve = body.can_improve ? '<button type="button" class="primary" id="improve">Улучшить образ</button>' : "";
-      app.innerHTML = '<p class="caption">' + escapeText(body.text || "") + '</p><div class="actions">' +
+      paint('<p class="caption">' + escapeText(body.text || "") + '</p><div class="actions">' +
         improve +
         '<button type="button" class="ghost" id="draw-anyway">Всё равно нарисовать</button>' +
-        '<button type="button" class="ghost" id="skip-draw">Отмена</button></div>';
+        '<button type="button" class="ghost" id="skip-draw">Отмена</button></div>');
       const improveButton = document.getElementById("improve");
       if (improveButton) {
         improveButton.onclick = async function () {
@@ -504,7 +552,7 @@
       const view = { outfits: state.outfits, notes: state.notes };
       renderOutfits(view);
       const image = document.querySelector(".swipe img");
-      if (image) image.src = "/miniapp/api/outfits/" + current.outfit_id + "/mannequin?t=" + encodeURIComponent(state.token);
+      if (image) bindPhoto(image, "/miniapp/api/outfits/" + current.outfit_id + "/mannequin");
       return;
     }
     state.mannequinNote = body.text || "Не удалось собрать образ на манекене. Попробуйте чуть позже.";

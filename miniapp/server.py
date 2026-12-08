@@ -1,17 +1,20 @@
 """HTTP Mini App на том же aiohttp, что health и вебхук оплаты.
 
-initData и токен сессии в URL страницы не попадают. Для картинок токен
-можно передать в ?t=, этот query в access-лог не пишется.
+initData и токен сессии в адрес страницы не попадают. Картинки принимают
+токен только в заголовке Authorization. Если query всё же останется,
+access-лог вырезает его из итоговой строки.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
 
 from aiohttp import web
 
+from config.settings import settings
 from miniapp.auth import AuthError, issue_session, read_session, verify
 from services.photo_purge import purge_stored_photos
 from services.wardrobe_sections import WARDROBE_FILTERS, _things_word
@@ -50,18 +53,23 @@ _QUERY_RE = re.compile(r"\?[^\s\"]*")
 
 
 class _RedactQuery(logging.Filter):
+    """Вырезает query из итоговой строки access-лога.
+
+    aiohttp кладёт уже собранную строку в record.msg и пустой args.
+    Поэтому чистить только args недостаточно: токен из query остаётся в msg.
+    """
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(self._clean(item) for item in record.args)
-        elif isinstance(record.msg, str):
+        if record.args:
+            try:
+                rendered = record.getMessage()
+            except Exception:
+                rendered = str(record.msg)
+            record.msg = _QUERY_RE.sub("", rendered)
+            record.args = ()
+        elif isinstance(record.msg, str) and "?" in record.msg:
             record.msg = _QUERY_RE.sub("", record.msg)
         return True
-
-    @staticmethod
-    def _clean(value):
-        if isinstance(value, str):
-            return _QUERY_RE.sub("", value)
-        return value
 
 
 def _install_log_filter() -> None:
@@ -78,19 +86,9 @@ def _unauthorized() -> web.Response:
     return _json({"error": "unauthorized"}, 401)
 
 
-def _image_path(path: str) -> bool:
-    if path.startswith("/miniapp/api/photos/"):
-        return True
-    if path.startswith("/miniapp/api/outfits/") and path.rsplit("/", 1)[-1] in {"image", "mannequin"}:
-        return True
-    return path.startswith("/miniapp/api/capsules/") and path.endswith("/collage")
-
-
 def _session(request: web.Request) -> dict:
     header = request.headers.get("Authorization", "")
     token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    if not token and _image_path(request.path):
-        token = request.query.get("t") or ""
     if not token:
         raise AuthError("token")
     return read_session(token)
@@ -329,6 +327,41 @@ def _bot(request: web.Request):
     return request.app.get(_BOT_KEY)
 
 
+_GENERATION_LOCKS: dict[tuple[str, int], asyncio.Lock] = {}
+_GENERATION_GUARD = asyncio.Lock()
+
+
+def _busy() -> web.Response:
+    return _json({"error": "Уже подбираю, подожди немного"}, 409)
+
+
+async def _acquire_generation(platform: str, user_id: int) -> tuple[str, int] | None:
+    """Один платный подбор на пользователя. Если слот занят — сразу None."""
+    key = (str(platform), int(user_id))
+    async with _GENERATION_GUARD:
+        lock = _GENERATION_LOCKS.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _GENERATION_LOCKS[key] = lock
+        if lock.locked():
+            return None
+        await lock.acquire()
+        return key
+
+
+async def _release_generation(key: tuple[str, int]) -> None:
+    async with _GENERATION_GUARD:
+        lock = _GENERATION_LOCKS.get(key)
+        if lock is not None and lock.locked():
+            lock.release()
+        if lock is not None and not lock.locked():
+            _GENERATION_LOCKS.pop(key, None)
+
+
+def reset_generation_locks() -> None:
+    _GENERATION_LOCKS.clear()
+
+
 async def outfits_create(request: web.Request) -> web.Response:
     try:
         session = _session(request)
@@ -353,14 +386,20 @@ async def outfits_create(request: web.Request) -> web.Response:
         return _json({"error": "bad request"}, 400)
     from services.outfit_screen import build_outfits
 
-    result = await build_outfits(
-        platform=session["platform"],
-        user_id=session["user_id"],
-        occasion=occasion,
-        base_item_id=base_item_id,
-        capsule_id=capsule_id,
-        bot=_bot(request),
-    )
+    slot = await _acquire_generation(session["platform"], session["user_id"])
+    if slot is None:
+        return _busy()
+    try:
+        result = await build_outfits(
+            platform=session["platform"],
+            user_id=session["user_id"],
+            occasion=occasion,
+            base_item_id=base_item_id,
+            capsule_id=capsule_id,
+            bot=_bot(request),
+        )
+    finally:
+        await _release_generation(slot)
     return _json(result, int(result.get("status") or 200))
 
 
@@ -371,7 +410,15 @@ async def outfits_other(request: web.Request) -> web.Response:
         return _unauthorized()
     from services.outfit_screen import build_other
 
-    result = await build_other(platform=session["platform"], user_id=session["user_id"], bot=_bot(request))
+    slot = await _acquire_generation(session["platform"], session["user_id"])
+    if slot is None:
+        return _busy()
+    try:
+        result = await build_other(
+            platform=session["platform"], user_id=session["user_id"], bot=_bot(request),
+        )
+    finally:
+        await _release_generation(slot)
     return _json(result, int(result.get("status") or 200))
 
 
@@ -399,14 +446,20 @@ async def outfit_action(request: web.Request) -> web.Response:
             body = {}
         if not isinstance(body, dict):
             body = {}
-        result = await outfit_screen.mannequin_outfit(
-            platform=session["platform"],
-            user_id=session["user_id"],
-            outfit_id=outfit_id,
-            bot=_bot(request),
-            force=bool(body.get("force")),
-            improve=bool(body.get("improve")),
-        )
+        slot = await _acquire_generation(session["platform"], session["user_id"])
+        if slot is None:
+            return _busy()
+        try:
+            result = await outfit_screen.mannequin_outfit(
+                platform=session["platform"],
+                user_id=session["user_id"],
+                outfit_id=outfit_id,
+                bot=_bot(request),
+                force=bool(body.get("force")),
+                improve=bool(body.get("improve")),
+            )
+        finally:
+            await _release_generation(slot)
     else:
         return _json({"error": "not found"}, 404)
     return _json(result, int(result.get("status") or 200))
@@ -486,9 +539,16 @@ async def capsule_collage(request: web.Request) -> web.Response:
 
 
 def register_miniapp(app: web.Application, *, bot=None) -> None:
-    """Добавить страницу и API. Существующие маршруты не трогает."""
-    app[_BOT_KEY] = bot
+    """Добавить страницу и API только при MINIAPP_ENABLED.
+
+    При выключенном флаге в роутере не появляется ни одного пути /miniapp.
+    Фильтр access-лога ставится в любом случае: чужой query не должен
+    оставить токен в итоговой строке, даже если маршрутов нет.
+    """
     _install_log_filter()
+    if not settings.miniapp_enabled:
+        return
+    app[_BOT_KEY] = bot
     app.router.add_get("/miniapp/", index_page)
     app.router.add_get("/miniapp", index_page)
     app.router.add_post("/miniapp/api/session", session_open)

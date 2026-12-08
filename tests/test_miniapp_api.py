@@ -1,8 +1,11 @@
 """API Mini App: свои вещи, фото, удаление и экран образа."""
 
+import asyncio
 import inspect
 import json
+import logging
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
@@ -19,7 +22,7 @@ from bot.storage import (
 )
 from config.settings import settings
 from miniapp.auth import issue_session
-from miniapp.server import register_miniapp
+from miniapp.server import register_miniapp, reset_generation_locks
 from services.outfit_generation_service import OutfitResult
 from services.outfit_screen import reset_screens
 
@@ -41,7 +44,7 @@ class MiniappApiTests(unittest.IsolatedAsyncioTestCase):
         self._enabled = settings.miniapp_enabled
         settings.bot_token = "123456:TEST_TELEGRAM_TOKEN"
         settings.max_bot_token = "test-max-token"
-        settings.miniapp_enabled = False
+        settings.miniapp_enabled = True
         app = web.Application()
         register_miniapp(app)
         self.client = TestClient(TestServer(app))
@@ -114,7 +117,8 @@ class MiniappApiTests(unittest.IsolatedAsyncioTestCase):
             )
             own_bytes = await own_photo.read()
             foreign = await self.client.get(
-                f"/miniapp/api/photos/items/{own}?t={_token(self.other_id)}",
+                f"/miniapp/api/photos/items/{own}",
+                headers=self._headers(self.other_id),
             )
         self.assertEqual(own_photo.status, 200)
         self.assertEqual(own_photo.content_type, "image/jpeg")
@@ -122,6 +126,62 @@ class MiniappApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(foreign.status, 404)
         called_users = [call.args[0] for call in s3.get_photo.call_args_list]
         self.assertNotIn(self.other_id, called_users)
+
+    async def test_image_query_token_is_not_accepted_or_logged(self) -> None:
+        own = await self._add(self.user_id, "top", "tg-photo-log", display_name="Лог")
+        query_token = "TESTQUERYTOKENMINIAPP"
+        session_token = _token(self.user_id)
+        access = logging.getLogger("aiohttp.access")
+        previous_level = access.level
+
+        class Capture(logging.Handler):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lines: list[str] = []
+                self.setFormatter(logging.Formatter("%(message)s"))
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.lines.append(self.format(record))
+                self.lines.append(record.getMessage())
+
+        capture = Capture()
+        access.setLevel(logging.INFO)
+        access.addHandler(capture)
+        try:
+            jpeg = b"\xff\xd8\xff\xd9"
+            with patch("services.s3_storage_service.s3_service") as s3:
+                s3.get_cutout.return_value = None
+                s3.get_photo.return_value = jpeg
+                with_header = await self.client.get(
+                    f"/miniapp/api/photos/items/{own}?t={query_token}",
+                    headers={"Authorization": f"Bearer {session_token}"},
+                )
+                no_header = await self.client.get(
+                    f"/miniapp/api/photos/items/{own}?t={query_token}",
+                )
+            direct = logging.LogRecord(
+                name="aiohttp.access",
+                level=logging.INFO,
+                pathname=__file__,
+                lineno=1,
+                msg="GET %s",
+                args=(f"/miniapp/api/photos/items/{own}?t={query_token}",),
+                exc_info=None,
+            )
+            self.assertTrue(access.filter(direct))
+            formatted = logging.Formatter("%(message)s").format(direct)
+            self.assertEqual(with_header.status, 200)
+            self.assertEqual(with_header.content_type, "image/jpeg")
+            self.assertEqual(await with_header.read(), jpeg)
+            self.assertEqual(no_header.status, 401)
+            self.assertTrue(capture.lines)
+            blob = "\n".join(capture.lines + [formatted, direct.getMessage()])
+            self.assertNotIn(query_token, blob)
+            self.assertNotIn(session_token, blob)
+            self.assertTrue(any("/miniapp/api/photos/items/" in line for line in capture.lines))
+        finally:
+            access.removeHandler(capture)
+            access.setLevel(previous_level)
 
     async def test_delete_and_clear_touch_only_own_items_and_s3(self) -> None:
         first = await self._add(self.user_id, "top", "del-1", display_name="Одна")
@@ -164,6 +224,8 @@ class OutfitScreenTests(unittest.IsolatedAsyncioTestCase):
         self._max = settings.max_bot_token
         settings.bot_token = "123456:TEST_TELEGRAM_TOKEN"
         settings.max_bot_token = "test-max-token"
+        self._enabled = settings.miniapp_enabled
+        settings.miniapp_enabled = True
         from bot.storage import _connect, _ph
 
         async with _connect() as db:
@@ -188,7 +250,9 @@ class OutfitScreenTests(unittest.IsolatedAsyncioTestCase):
         await clear_user_items(self.user_id)
         settings.bot_token = self._telegram
         settings.max_bot_token = self._max
+        settings.miniapp_enabled = self._enabled
         reset_screens()
+        reset_generation_locks()
         await self.client.close()
 
     def _patches(self, generate, can, increment):
@@ -264,7 +328,8 @@ class OutfitScreenTests(unittest.IsolatedAsyncioTestCase):
             outfit_id = created_body["outfits"][0]["outfit_id"]
             self.assertEqual(created_body["outfits"][0]["title"], "Образ 1/1")
             image = await self.client.get(
-                f"/miniapp/api/outfits/{outfit_id}/image?t={_token(self.user_id)}",
+                f"/miniapp/api/outfits/{outfit_id}/image",
+                headers=self.headers,
             )
             self.assertEqual(image.status, 200)
             foreign = await self.client.get(
@@ -370,6 +435,47 @@ class OutfitScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Лимит образов", body["text"])
         draw.assert_not_awaited()
 
+    async def test_parallel_outfit_request_is_rejected(self) -> None:
+        await set_user_gender(self.user_id, "female")
+        started = asyncio.Event()
+        release = asyncio.Event()
+        generate = AsyncMock()
+
+        async def slow(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+            return [OutfitResult(
+                description="Спокойный образ",
+                items={"top": ["secret-file-id-not-for-client"]},
+                image_prompt="",
+                why="Спокойно",
+            )]
+
+        generate.side_effect = slow
+        can = AsyncMock(return_value=(True, ""))
+        increment = AsyncMock()
+        patches = self._patches(generate, can, increment)
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            first = asyncio.create_task(self.client.post(
+                "/miniapp/api/outfits",
+                headers=self.headers,
+                json={"occasion": "walk", "base_item_id": self.top_id},
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                second = await self.client.post(
+                    "/miniapp/api/outfits",
+                    headers=self.headers,
+                    json={"occasion": "walk", "base_item_id": self.top_id},
+                )
+            finally:
+                release.set()
+            first_response = await first
+        self.assertEqual(second.status, 409)
+        self.assertEqual((await second.json())["error"], "Уже подбираю, подожди немного")
+        self.assertEqual(first_response.status, 200)
+        self.assertEqual(generate.await_count, 1)
+
 
 class MiniappFlagTests(unittest.TestCase):
     def test_disabled_flag_does_not_change_board_keyboard(self) -> None:
@@ -400,5 +506,75 @@ class MiniappFlagTests(unittest.TestCase):
             self.assertEqual(len(opened), 1)
             self.assertEqual(opened[0].text, "Открыть гардероб")
             self.assertTrue(opened[0].web_app.url.startswith("https://"))
+        finally:
+            settings.miniapp_enabled = previous
+
+    def test_frontend_loads_images_without_query_token(self) -> None:
+        source = Path("miniapp/static/app.js").read_text(encoding="utf-8")
+        self.assertNotIn("?t=", source)
+        self.assertNotIn("encodeURIComponent(state.token)", source)
+        self.assertIn('Authorization: "Bearer " + state.token', source)
+        self.assertIn("createObjectURL", source)
+        self.assertIn("revokeObjectURL", source)
+        server = Path("miniapp/server.py").read_text(encoding="utf-8")
+        self.assertNotIn('query.get("t")', server)
+
+
+class MiniappRouteFlagTests(unittest.IsolatedAsyncioTestCase):
+    def test_webhook_calls_register_and_register_checks_flag(self) -> None:
+        from bot.webhook_main import main
+
+        source = inspect.getsource(main)
+        self.assertIn("register_miniapp(app, bot=bot)", source)
+        self.assertIn('add_get("/", health)', source)
+        self.assertIn("settings.miniapp_enabled", inspect.getsource(register_miniapp))
+
+    async def asyncTearDown(self) -> None:
+        client = getattr(self, "client", None)
+        if client is not None:
+            await client.close()
+
+    async def _open(self, enabled: bool) -> web.Application:
+        settings.miniapp_enabled = enabled
+        app = web.Application()
+
+        async def health(_request: web.Request) -> web.Response:
+            return web.Response(text="OK")
+
+        app.router.add_get("/", health)
+        register_miniapp(app)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        return app
+
+    async def test_disabled_flag_registers_no_miniapp_paths(self) -> None:
+        previous = settings.miniapp_enabled
+        try:
+            app = await self._open(False)
+            described = [
+                " ".join(str(value) for value in resource.get_info().values())
+                for resource in app.router.resources()
+            ]
+            self.assertFalse(any("/miniapp" in text for text in described))
+            root = await self.client.get("/")
+            self.assertEqual(root.status, 200)
+            self.assertEqual(await root.text(), "OK")
+            for path in ("/miniapp/", "/miniapp", "/miniapp/static/app.js"):
+                response = await self.client.get(path)
+                self.assertEqual(response.status, 404, path)
+            posted = await self.client.post("/miniapp/api/session")
+            self.assertEqual(posted.status, 404)
+        finally:
+            settings.miniapp_enabled = previous
+
+    async def test_enabled_flag_serves_miniapp_page(self) -> None:
+        previous = settings.miniapp_enabled
+        try:
+            await self._open(True)
+            page = await self.client.get("/miniapp/")
+            self.assertEqual(page.status, 200)
+            root = await self.client.get("/")
+            self.assertEqual(root.status, 200)
+            self.assertEqual(await root.text(), "OK")
         finally:
             settings.miniapp_enabled = previous
