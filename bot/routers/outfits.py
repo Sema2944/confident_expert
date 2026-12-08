@@ -128,13 +128,9 @@ def _single_flight(handler):
 
 
 def outfit_choice_hint(count: int) -> str:
-    """Подсказка под кнопки, которые сейчас на экране."""
-    if count == 1:
-        return "«Сохранить» запоминает образ, «На манекене» показывает его на фигуре."
-    return (
-        "Нажми «Сохранить 1», чтобы оставить образ, "
-        "или «На манекене 1», чтобы увидеть его на фигуре."
-    )
+    """Одна строка и для одного образа, и для нескольких."""
+    _ = count
+    return "💾 сохранить · 🧍 на манекене · 🛍 чего не хватает"
 
 
 def _actor_id(message: Message, user_id: int | None = None) -> int:
@@ -864,7 +860,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
                     photo=BufferedInputFile(collage, filename="outfit_collage.png"),
                     caption=(
                         "Образ на манекене сейчас не получился. "
-                        "Вот коллаж из твоих вещей. Можно нажать «На манекене» ещё раз."
+                        "Вот коллаж из твоих вещей. Можно нажать «🧍» ещё раз."
                     ),
                 )
                 await _log_outfit_event(
@@ -1652,7 +1648,7 @@ async def outfit_pick(callback: CallbackQuery, state: FSMContext) -> None:
 
 _ALREADY_IN_WARDROBE = (
     "Эти вещи уже в твоём гардеробе, покупать их не нужно. "
-    "Нажми «Чего не хватает» — покажу 2–3 вещи, которых в образе нет."
+    "Нажми «🛍» — покажу 2–3 вещи, которых в образе нет."
 )
 
 
@@ -1730,7 +1726,7 @@ async def buy_outfit_number(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "outfit:buy")
 async def buy_outfit(callback: CallbackQuery, state: FSMContext) -> None:
-    """Старая кнопка «Купить образ» ведёт к «Чего не хватает», а не в магазин."""
+    """Старая кнопка «Купить образ» ведёт к «🛍», а не в магазин."""
     try:
         await callback.answer()
     except Exception:

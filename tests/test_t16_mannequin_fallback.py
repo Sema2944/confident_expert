@@ -89,7 +89,7 @@ class MannequinFallbackTests(_VisualizeCase):
         callback, stylize, logs = await self._visualize(description="", collage=b"collage")
         caption = callback.message.answer_photo.await_args.kwargs["caption"]
         self.assertIn("не получился", caption)
-        self.assertIn("Можно нажать «На манекене» ещё раз.", caption)
+        self.assertIn("Можно нажать «🧍» ещё раз.", caption)
         self.assertNotIn("👗", caption)
         self.assertNotIn("Визуализац", caption)
         self.assertNotIn("временно недоступна", caption)

@@ -308,14 +308,14 @@ def after_upload_capsule_keyboard(capsule_names: list[str], item_id: int) -> Inl
 
 
 def outfit_choice_keyboard(count: int) -> InlineKeyboardMarkup:
-    """Сохранить, манекен и пробелы — только у показанных образов."""
+    """Сохранить, манекен и пробелы — иконки только у показанных образов."""
     save_row = []
     viz_row = []
     gap_row = []
     for i in range(1, count + 1):
-        save = "Сохранить" if count == 1 else f"Сохранить {i}"
-        mannequin = "На манекене" if count == 1 else f"На манекене {i}"
-        gaps = "Чего не хватает" if count == 1 else f"Чего не хватает {i}"
+        save = "💾" if count == 1 else f"💾 {i}"
+        mannequin = "🧍" if count == 1 else f"🧍 {i}"
+        gaps = "🛍" if count == 1 else f"🛍 {i}"
         save_row.append(InlineKeyboardButton(text=save, callback_data=f"outfit:pick:{i}"))
         viz_row.append(InlineKeyboardButton(text=mannequin, callback_data=f"outfit:visualize:{i}"))
         gap_row.append(InlineKeyboardButton(text=gaps, callback_data=f"outfit:gaps:{i}"))
