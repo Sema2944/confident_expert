@@ -24,6 +24,7 @@ from bot.routers.outfits import (
     _generate_from_occasion,
     buy_outfit,
     buy_outfit_number,
+    capsule_optional,
     change_base,
     outfit_from_item,
     start_occasion,
@@ -240,7 +241,26 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
         joined = "\n".join(_texts(message))
         self.assertNotIn("Выбери базовую вещь", joined)
         self.assertNotIn("всего гардероба", joined)
-        self.assertIn("необязательна", joined)
+        self.assertNotIn("Капсула необязательна", joined)
+        self.assertNotIn("Собрать из капсулы", joined)
+
+    async def test_old_capsule_optional_callback_still_lists_capsules(self) -> None:
+        callback = AsyncMock()
+        callback.data = "capsule:optional:date"
+        callback.from_user.id = 5
+        state = _State()
+        with patch(
+            "bot.routers.outfits.get_user_capsules",
+            new=AsyncMock(return_value=[{"id": 4, "name": "Офис", "icon": "💊"}]),
+        ):
+            await capsule_optional(callback, state)
+        self.assertIn("Выбери капсулу", callback.message.answer.await_args.args[0])
+        buttons = [
+            button.text
+            for row in callback.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("💊 Офис", buttons)
 
     async def test_other_outfits_use_same_occasion_not_base_picker(self) -> None:
         callback = AsyncMock()

@@ -9,7 +9,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 
 from bot.keyboards import (
     after_like_keyboard, after_why_keyboard,
-    capsule_optional_keyboard, capsule_select_keyboard,
+    capsule_select_keyboard,
     gender_keyboard, mannequin_review_keyboard, menu_keyboard, occasion_keyboard,
     outfit_choice_keyboard, outfit_reaction_keyboard,
 )
@@ -1252,11 +1252,6 @@ async def _generate_from_occasion(message: Message, state: FSMContext, occasion:
         user_id=user_id,
         base_is_auto=not base_id,
     )
-    if not capsule_ids and await get_user_capsules(user_id):
-        await message.answer(
-            "Капсула необязательна. Можно собрать образ только из неё:",
-            reply_markup=capsule_optional_keyboard(occasion),
-        )
 
 
 async def start_occasion(
