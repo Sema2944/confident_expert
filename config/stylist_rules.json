@@ -95,6 +95,35 @@
     "pattern_rule": "one_noticeable_print",
     "black_brown_navy": "ok"
   },
+  "color_aliases": {
+    "тёмно-синий": "navy",
+    "темно-синий": "navy",
+    "оливковый": "olive",
+    "оливк": "olive",
+    "графитовый": "gray",
+    "графит": "gray",
+    "молочный": "cream",
+    "молочн": "cream",
+    "бордовый": "burgundy",
+    "бордов": "burgundy",
+    "хаки": "khaki",
+    "мятный": "green",
+    "мятн": "green",
+    "пудровый": "pink",
+    "пудров": "pink",
+    "бирюзовый": "light_blue",
+    "бирюз": "light_blue",
+    "лавандовый": "purple",
+    "лаванд": "purple",
+    "песочный": "beige",
+    "терракотовый": "orange",
+    "горчичный": "yellow",
+    "вишнёвый": "burgundy",
+    "вишневый": "burgundy",
+    "изумрудный": "green",
+    "шоколадный": "brown",
+    "антрацит": "gray"
+  },
   "formality": {
     "legacy_map": {"sport": 1, "casual": 2, "smart": 3, "office": 4},
     "occasion_targets": {
@@ -125,7 +154,22 @@
   },
   "season": {
     "winter_requires_outerwear_if_present": true,
-    "summer_penalize_heavy_outerwear": true
+    "summer_penalize_heavy_outerwear": true,
+    "penalties": {
+      "winter_open_shoes": 0.15,
+      "winter_no_warm_layer": 0.1,
+      "summer_winter_shoes": 0.15,
+      "rain_light_suede": 0.2,
+      "rain_open_shoes": 0.12
+    }
+  },
+  "hat": {
+    "winter_max_temp_c": 5,
+    "demi_max_temp_c": 8,
+    "business_occasions": ["work_office", "interview"],
+    "evening_occasions": ["date", "party", "going_out"],
+    "sport_occasions": ["sport_active", "sport_travel"],
+    "sun_hat_markers": ["панам", "кепк", "cap", "бейсбол", "шляп", "sun hat"]
   },
   "scoring": {
     "weights": {

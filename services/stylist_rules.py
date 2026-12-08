@@ -124,14 +124,33 @@ def _fold(value: object) -> str:
     return " ".join(text.split())
 
 
+def _alias_table() -> dict[str, str]:
+    """Точные слова из кода и color_aliases из JSON. Ключи уже нормализованы."""
+    table: dict[str, str] = {}
+    for key, family in _COLOR_FAMILIES.items():
+        table[_fold(key)] = family
+    aliases = load_rules().get("color_aliases") or {}
+    if isinstance(aliases, dict):
+        for key, family in aliases.items():
+            folded = _fold(key)
+            if folded and isinstance(family, str) and family.strip():
+                table[folded] = family.strip()
+    return table
+
+
 def normalize_color_family(primary_color: object) -> str | None:
-    folded = _fold(primary_color).replace(" ", " ")
+    """Семейство цвета. Нет в таблице и алиасах — neutral, а не «плохо». Пусто — None."""
+    folded = _fold(primary_color)
     if not folded or folded == "unknown":
         return None
-    if folded in _COLOR_FAMILIES:
-        return _COLOR_FAMILIES[folded]
-    underscored = folded.replace(" ", "_")
-    return _COLOR_FAMILIES.get(underscored)
+    table = _alias_table()
+    found = table.get(folded) or table.get(folded.replace(" ", "_"))
+    if found:
+        return found
+    for key in sorted((item for item in table if len(item) >= 4), key=len, reverse=True):
+        if key in folded:
+            return table[key]
+    return "neutral"
 
 
 def _slot(item: dict) -> str | None:
@@ -245,7 +264,7 @@ def _family_of(item: dict) -> str | None:
 
 
 def _is_vivid(family: str | None, rules: dict) -> bool:
-    if not family:
+    if not family or family == "neutral":
         return False
     neutrals = set(rules["color"]["neutrals"])
     soft = set(rules["color"]["near_neutrals_soft"])
@@ -299,6 +318,7 @@ def score_outfit(
     season: str,
     liked_file_ids: set[str] | None = None,
     recently_used: set[str] | None = None,
+    weather: dict | None = None,
 ) -> ScoreResult:
     rules = load_rules()
     weights = rules["scoring"]["weights"]
@@ -334,7 +354,7 @@ def score_outfit(
         "color_palette": _color_component(present, families, vivid, rules, issues),
         "formality_match": _formality_component(present, occasion, rules, issues),
         "silhouette_balance": _silhouette_component(slots, issues),
-        "season_weather": _season_component(present, season, issues),
+        "season_weather": _season_component(present, season, issues, weather),
         "texture_variety": _texture_component(present, issues),
         "novelty_and_likes": _novelty_component(present, liked_file_ids, recently_used),
     }
@@ -360,7 +380,7 @@ def _color_component(
     issues: list[str],
 ) -> float:
     """Монохром выше одного акцента, один акцент выше двух несвязанных ярких цветов."""
-    neutrals = set(rules["color"]["neutrals"]) | set(rules["color"]["near_neutrals_soft"])
+    neutrals = set(rules["color"]["neutrals"]) | set(rules["color"]["near_neutrals_soft"]) | {"neutral"}
     unique = set(families)
     if not unique or unique <= neutrals:
         value = 1.0
@@ -433,17 +453,108 @@ def _silhouette_component(slots: dict[str, list[dict]], issues: list[str]) -> fl
     return 0.8
 
 
-def _season_component(items: list[dict], season: str, issues: list[str]) -> float:
-    has_outer = any(_slot(item) == "outerwear" for item in items)
+_OPEN_SHOES = ("сандал", "босонож", "шлёпан", "шлепан", "сланц", "вьетнам", "sandal", "flip flop")
+_WINTER_SHOES = ("угг", "ugg", "вален", "дутик", "унты", "пимы", "меховуш", "winter boot", "snow boot", "зимн")
+_WARM_WORDS = (
+    "свитер", "джемпер", "пуловер", "водолаз", "кардиган", "пальто", "пуховик",
+    "шерст", "wool", "knit", "sweater", "coat", "parka", "парка", "худи",
+)
+_LIGHT_FAMILIES = {"white", "cream", "beige", "camel"}
+
+
+def _item_text(item: dict) -> str:
+    return " ".join(_fold(item.get(key)) for key in ("type", "display_name", "material", "shoe_style", "primary_color"))
+
+
+def _open_summer_shoes(items: list[dict]) -> bool:
+    for item in items:
+        if _slot(item) != "shoes":
+            continue
+        text = _item_text(item)
+        if any(token in text for token in _OPEN_SHOES):
+            return True
+    return False
+
+
+def _winter_closed_shoes(items: list[dict]) -> bool:
+    for item in items:
+        if _slot(item) != "shoes":
+            continue
+        text = _item_text(item)
+        if any(token in text for token in _WINTER_SHOES):
+            return True
+    return False
+
+
+def _has_warm_layer(items: list[dict]) -> bool:
+    for item in items:
+        if _slot(item) == "outerwear":
+            return True
+        text = _item_text(item)
+        if any(token in text for token in _WARM_WORDS):
+            return True
+    return False
+
+
+def _light_suede(items: list[dict]) -> bool:
+    for item in items:
+        text = _item_text(item)
+        material = _fold(item.get("material")).replace(" ", "")
+        if "замш" not in text and "suede" not in text and material not in {"suede", "замша"}:
+            continue
+        lightness = _fold(item.get("lightness")).replace(" ", "")
+        family = normalize_color_family(item.get("primary_color"))
+        if lightness == "light" or family in _LIGHT_FAMILIES or "светл" in text or "молоч" in text:
+            return True
+    return False
+
+
+def _cold_context(season: str, weather: dict | None) -> bool:
     if season == "winter":
-        if has_outer:
-            return 1.0
-        issues.append("Добавь верхнюю одежду на зиму — пальто, куртку или пуховик.")
-        return 0.45
+        return True
+    if not isinstance(weather, dict):
+        return False
+    temp = weather.get("temp_c")
+    if isinstance(temp, bool) or not isinstance(temp, (int, float)):
+        return False
+    limit = float((load_rules().get("hat") or {}).get("winter_max_temp_c", 5))
+    return float(temp) <= limit
+
+
+def _season_penalties() -> dict:
+    raw = (load_rules().get("season") or {}).get("penalties") or {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _season_component(items: list[dict], season: str, issues: list[str], weather: dict | None = None) -> float:
+    value = 1.0
+    penalties = _season_penalties()
+    if season == "winter":
+        if any(_slot(item) == "outerwear" for item in items):
+            value = 1.0
+        else:
+            issues.append("Добавь верхнюю одежду на зиму — пальто, куртку или пуховик.")
+            value = 0.45
     if season == "summer" and any(_heavy_outerwear(item) for item in items):
         issues.append("Для лета замени тяжёлую верхнюю одежду на что-то легче.")
-        return 0.2
-    return 1.0
+        value = min(value, 0.2)
+    if _cold_context(season, weather) and _open_summer_shoes(items):
+        issues.append("В холод замени сандалии и босоножки на закрытую обувь.")
+        value -= float(penalties.get("winter_open_shoes", 0.15))
+    if _cold_context(season, weather) and not _has_warm_layer(items):
+        issues.append("Добавь тёплый слой: свитер, кардиган или куртку.")
+        value -= float(penalties.get("winter_no_warm_layer", 0.1))
+    if season == "summer" and _winter_closed_shoes(items):
+        issues.append("Летом замени зимнюю закрытую обувь на более лёгкую.")
+        value -= float(penalties.get("summer_winter_shoes", 0.15))
+    if isinstance(weather, dict) and weather.get("rain") is True:
+        if _light_suede(items):
+            issues.append("В дождь светлая замша промокнет: лучше другая пара.")
+            value -= float(penalties.get("rain_light_suede", 0.2))
+        if _open_summer_shoes(items):
+            issues.append("В дождь открытая обувь промокнет.")
+            value -= float(penalties.get("rain_open_shoes", 0.12))
+    return max(0.05, min(1.0, value))
 
 
 def _texture_component(items: list[dict], issues: list[str]) -> float:
@@ -557,3 +668,81 @@ def suggest_one_swap(
                     score=scored,
                 )
     return best
+
+
+def _temperature(weather: dict | None) -> float | None:
+    if not isinstance(weather, dict):
+        return None
+    temp = weather.get("temp_c")
+    if isinstance(temp, bool) or not isinstance(temp, (int, float)):
+        return None
+    return float(temp)
+
+
+def _headwear_text(item: dict) -> str:
+    return " ".join(_fold(item.get(key)) for key in ("type", "display_name", "category"))
+
+
+def _is_sun_hat(items: list[dict], markers: list) -> bool:
+    folded = [_fold(token) for token in markers if _fold(token)]
+    for item in items or []:
+        text = _headwear_text(item)
+        category = _fold(item.get("category")).replace(" ", "")
+        looks_like_hat = category == "headwear" or any(
+            token in text for token in ("шапк", "кепк", "панам", "шляп", "beanie", "cap", "hat")
+        )
+        if looks_like_hat and any(marker in text for marker in folded):
+            return True
+    return False
+
+
+def hat_allowed(season, weather, occasion, outfit_items) -> bool:
+    """Можно ли добавить шапку. Пороги и поводы лежат в разделе hat JSON."""
+    rules = load_rules().get("hat") or {}
+    code = str(occasion or "").strip()
+    if code in set(rules.get("business_occasions") or []):
+        return False
+    if code in set(rules.get("evening_occasions") or []):
+        return False
+    name = _fold(season).replace(" ", "")
+    temp = _temperature(weather if isinstance(weather, dict) else None)
+    rain = isinstance(weather, dict) and weather.get("rain") is True
+    if name == "winter":
+        if temp is None:
+            return True
+        return temp <= float(rules.get("winter_max_temp_c", 5))
+    if name == "demi":
+        if rain:
+            return True
+        if temp is None:
+            return False
+        return temp <= float(rules.get("demi_max_temp_c", 8))
+    if name == "summer":
+        if code in set(rules.get("sport_occasions") or []):
+            return True
+        return _is_sun_hat(outfit_items, list(rules.get("sun_hat_markers") or []))
+    return True
+
+
+def rules_digest() -> list[str]:
+    """До 10 коротких строк: одна и та же логика у кода и у промпта."""
+    rules = load_rules()
+    color = rules.get("color") or {}
+    hat = rules.get("hat") or {}
+    thresholds = (rules.get("scoring") or {}).get("thresholds") or {}
+    vivid = color.get("max_non_neutral_colors", 2)
+    winter_max = hat.get("winter_max_temp_c", 5)
+    demi_max = hat.get("demi_max_temp_c", 8)
+    lines = [
+        f"Цвета: нейтральная база, ярких не больше {vivid}. Неизвестный цвет нейтрален.",
+        "Один заметный принт. Чёрный с коричневым и тёмно-синим можно.",
+        "Формальность близка к поводу, сильный разброс снижает балл.",
+        "Офис и собеседование: без шорт, леггинсов, джоггеров и грубой обуви.",
+        "Зима и холод: тёплый слой, без сандалий, шлёпанцев и босоножек.",
+        "Лето: без тяжёлого верха и закрытой зимней обуви.",
+        "Дождь: светлая замша и открытая обувь получают штраф.",
+        f"Шапка зимой, если не теплее {winter_max}°C или градусы неизвестны.",
+        f"Деми — шапка только до {demi_max}°C или в дождь. Лето — спорт или панама/кепка.",
+        f"В деловой и вечерний повод шапку не бери. Порог показа {thresholds.get('show_if_score_gte', 60)}.",
+    ]
+    return lines[:10]
