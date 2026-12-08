@@ -3,9 +3,13 @@ from __future__ import annotations
 from datetime import datetime
 import logging
 from pathlib import Path
+import time
 
 from config.settings import settings
 from services.ai_http import ai_async_client
+
+_CACHE_TTL_SECONDS = 24 * 60 * 60
+_CACHE: dict[tuple[str, int], tuple[float, str]] = {}
 
 
 class FashionTrendService:
@@ -72,57 +76,18 @@ class FashionTrendService:
         return choices[0].get("message", {}).get("content", "").strip() or None
 
     async def _get_cached(self, season: str, year: int) -> str | None:
-        """Проверяет кэш трендов в SQLite (если таблица существует)."""
-        try:
-            from bot.storage import _connect
-
-            async with _connect() as connection:
-                cursor = await connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='trend_cache'"
-                )
-                if not await cursor.fetchone():
-                    return None
-
-                cursor = await connection.execute(
-                    """
-                    SELECT digest FROM trend_cache
-                    WHERE season = ? AND year = ?
-                    AND cached_at > datetime('now', '-24 hours')
-                    """,
-                    (season, year),
-                )
-                row = await cursor.fetchone()
-                return row["digest"] if row else None
-        except Exception:
+        """Кэш трендов в памяти процесса: без таблицы в базе, живёт до рестарта бота."""
+        entry = _CACHE.get((season, year))
+        if entry is None:
             return None
+        saved_at, digest = entry
+        if time.monotonic() - saved_at > _CACHE_TTL_SECONDS:
+            _CACHE.pop((season, year), None)
+            return None
+        return digest
 
     async def _save_cache(self, season: str, year: int, digest: str) -> None:
-        """Сохраняет тренды в кэш."""
-        try:
-            from bot.storage import _connect
-
-            async with _connect() as connection:
-                await connection.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS trend_cache (
-                        season TEXT NOT NULL,
-                        year INTEGER NOT NULL,
-                        digest TEXT NOT NULL,
-                        cached_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                        PRIMARY KEY (season, year)
-                    )
-                    """
-                )
-                await connection.execute(
-                    """
-                    INSERT OR REPLACE INTO trend_cache (season, year, digest, cached_at)
-                    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                    """,
-                    (season, year, digest),
-                )
-                await connection.commit()
-        except Exception:
-            logging.exception("Failed to cache trend digest")
+        _CACHE[(season, year)] = (time.monotonic(), digest)
 
     @classmethod
     def _fallback_trends(cls, season: str, year: int) -> str:
