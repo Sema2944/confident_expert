@@ -85,9 +85,8 @@ class FashionTrendService:
         self._last_signals = list(signals)
         source_signals = format_signals_for_prompt(signals)
         template = self._PROMPT_PATH.read_text(encoding="utf-8")
-        safe_signals = source_signals.replace("{", "{{").replace("}", "}}")
         prompt = template.format(
-            source_signals=safe_signals,
+            source_signals=source_signals,
             season=self._SEASON_LABELS.get(season, season),
             year=year,
         )
