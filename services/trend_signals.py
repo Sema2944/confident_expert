@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 # Who What Wear около 3 МБ, поэтому потолок чуть выше, чтобы лента не обрезалась.
 MAX_FEED_BYTES = 4 * 1024 * 1024
-FEED_TIMEOUT_SECONDS = 8.0
+FEED_TIMEOUT_SECONDS = 10.0
 SIGNAL_TTL_SECONDS = 24 * 60 * 60
 MIN_SIGNALS = 10
 MAX_SIGNALS = 20
@@ -244,9 +244,21 @@ async def _fetch_feed(feed: TrendFeed) -> bytes:
         import httpx_socks
 
         transport = httpx_socks.AsyncProxyTransport.from_url(proxy)
-        client = httpx.AsyncClient(transport=transport, timeout=timeout, trust_env=False, headers=headers)
+        client = httpx.AsyncClient(
+            transport=transport,
+            timeout=timeout,
+            trust_env=False,
+            headers=headers,
+            follow_redirects=True,
+        )
     else:
-        client = httpx.AsyncClient(timeout=timeout, trust_env=False, headers=headers)
+        # 301 у BURO, Who What Wear и PEOPLETALK ведёт на тот же сайт. Без этого лента считается ошибкой.
+        client = httpx.AsyncClient(
+            timeout=timeout,
+            trust_env=False,
+            headers=headers,
+            follow_redirects=True,
+        )
     async with client:
         async with client.stream("GET", feed.url) as response:
             response.raise_for_status()
