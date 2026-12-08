@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     image_use_proxy: bool = True
     # Адрес API MAX. platform-api2.max.ru (дефолт maxapi 1.2.x) имеет сертификат Russian Trusted CA.
     max_api_url: str = "https://platform-api.max.ru"
+    # Mini App выключена, пока явно не включат. Бот при этом работает как раньше.
+    miniapp_enabled: bool = False
+    miniapp_public_url: str = "https://bot.shkaf-rabotaet.ru/miniapp/"
 
     @model_validator(mode="after")
     def normalize_runtime(self) -> "Settings":
