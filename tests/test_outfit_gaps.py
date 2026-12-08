@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import quote_plus, unquote_plus
 
 from bot.routers.outfits import outfit_gaps
-from services.outfit_gaps import _family, _has, _ru_color, suggest_missing_pieces
+from services.outfit_gaps import _family, _has, _has_bag, _ru_color, suggest_missing_pieces
 from services.visual_search_service import build_affiliate_link
 
 
@@ -122,6 +122,9 @@ class StylistGapTests(unittest.TestCase):
         self.assertNotIn("Аксессуар", joined)
         self.assertNotIn("Жакет", joined)
         self.assertNotIn("Верх", joined)
+        self.assertNotIn("сумк", joined.lower())
+        self.assertNotIn("рюкзак", joined.lower())
+        self.assertNotIn("клатч", joined.lower())
         self.assertNotIn("Низ", joined)
         self.assertNotIn("Обувь", joined)
 
@@ -296,3 +299,134 @@ class WordBoundaryTests(unittest.TestCase):
         titles = " ".join(item["title"].lower() for item in found)
         self.assertIn("шапк", titles)
         self.assertTrue(any(word in titles for word in ("ботинк", "кроссов")))
+
+
+def _ready_outfit(shoe: str = "brown") -> list[dict]:
+    return [
+        {"category": "top", "type": "shirt", "primary_color": "olive", "display_name": "Рубашка"},
+        {"category": "bottom", "type": "jeans", "primary_color": "blue", "display_name": "Джинсы"},
+        {"category": "shoes", "type": "boots", "primary_color": shoe, "display_name": "Ботинки"},
+        {"category": "outerwear", "type": "jacket", "primary_color": "beige", "display_name": "Куртка"},
+    ]
+
+
+def _gaps(outfit: list[dict], **kwargs) -> list[dict]:
+    params = {
+        "season": "demi",
+        "occasion": "walk",
+        "gender": "female",
+        "outfit_items": outfit,
+        "wardrobe": outfit,
+    }
+    params.update(kwargs)
+    return suggest_missing_pieces({"top", "bottom", "shoes", "outerwear"}, **params)
+
+
+class WomensBagTests(unittest.TestCase):
+    def test_walk_autumn_bag_matches_neutral_shoes(self) -> None:
+        found = _gaps(_ready_outfit("brown"), season="demi", occasion="walk")
+        titles = [item["title"] for item in found]
+        self.assertIn("Сумка кросс-боди коричневая кожаная матовая", titles)
+        bag = next(item for item in found if item["title"].startswith("Сумка кросс-боди"))
+        self.assertEqual(bag["item"], "сумка")
+        self.assertEqual(bag["fit"], "кросс-боди")
+        self.assertEqual(bag["material"], "кожа")
+        self.assertEqual(bag["texture"], "матовая")
+        self.assertTrue(bag["query"].endswith("женский"))
+        self.assertLessEqual(len(found), 3)
+        self.assertTrue(all("," not in item["query"] and "/" not in item["query"] for item in found))
+        self.assertTrue(all(item["title"].casefold() != "аксессуар" for item in found))
+
+    def test_sport_winter_female_keeps_coat_hat_and_backpack(self) -> None:
+        outfit = _sport_winter_outfit()
+        found = suggest_missing_pieces(
+            {"top", "bottom", "shoes"},
+            season="winter",
+            occasion="sport_active",
+            gender="female",
+            outfit_items=outfit,
+            wardrobe=outfit,
+        )
+        self.assertEqual(
+            [item["title"] for item in found],
+            [
+                "Пальто кэмел прямое оверсайз",
+                "Шапка бини кэмел",
+                "Рюкзак коричневый спортивный",
+            ],
+        )
+        bag = found[2]
+        self.assertEqual(bag["item"], "рюкзак")
+        self.assertEqual(bag["fit"], "спортивный")
+        self.assertEqual(bag["material"], "")
+        self.assertNotIn(",", bag["query"])
+        self.assertNotIn("/", bag["query"])
+
+    def test_office_tote_and_evening_clutch(self) -> None:
+        outfit = _ready_outfit("black")
+        office = _gaps(outfit, occasion="work_office")
+        self.assertTrue(any(item["title"] == "Сумка тоут чёрная кожаная" for item in office))
+        for occasion in ("date", "party"):
+            found = _gaps(outfit, occasion=occasion)
+            self.assertTrue(
+                any(item["title"] == "Клатч чёрный кожаный" for item in found),
+                occasion,
+            )
+
+    def test_summer_walk_is_a_fabric_shopper(self) -> None:
+        found = _gaps(_ready_outfit("brown"), season="summer", occasion="walk")
+        self.assertTrue(any(item["title"] == "Сумка шоппер коричневая тканевая" for item in found))
+
+    def test_bag_in_wardrobe_is_not_offered(self) -> None:
+        outfit = _ready_outfit()
+        for extra in (
+            {"category": "accessory", "type": "bag", "display_name": "Сумка"},
+            {"category": "accessory", "type": "Сумка", "display_name": "Сумка"},
+            {"category": "accessory", "type": "Клатч", "display_name": "Клатч"},
+            {"category": "accessory", "type": "backpack", "display_name": "Рюкзак"},
+        ):
+            found = _gaps(outfit, wardrobe=[*outfit, extra])
+            blob = " ".join(item["title"].lower() for item in found)
+            self.assertNotIn("сумк", blob)
+            self.assertNotIn("клатч", blob)
+            self.assertNotIn("рюкзак", blob)
+
+    def test_baggy_jeans_do_not_count_as_a_bag(self) -> None:
+        baggy = {"category": "bottom", "type": "baggy jeans", "display_name": "baggy jeans"}
+        named = {"category": "accessory", "type": "baggy jeans", "display_name": "baggy jeans"}
+        self.assertFalse(_has_bag([baggy, named]))
+        found = _gaps(_ready_outfit(), wardrobe=[*_ready_outfit(), baggy, named])
+        self.assertTrue(any(item["title"].startswith("Сумка кросс-боди") for item in found))
+
+    def test_belt_does_not_block_the_bag(self) -> None:
+        belt = {"category": "accessory", "type": "belt", "display_name": "Ремень"}
+        found = _gaps(_ready_outfit(), wardrobe=[*_ready_outfit(), belt])
+        self.assertTrue(any("Сумка кросс-боди" in item["title"] for item in found))
+
+    def test_male_unspecified_and_unknown_wardrobe_skip_the_bag(self) -> None:
+        outfit = _ready_outfit()
+        for gender in ("male", "unspecified", None):
+            found = _gaps(outfit, gender=gender)
+            blob = " ".join(item["title"].lower() for item in found)
+            self.assertNotIn("сумк", blob, gender)
+            self.assertNotIn("клатч", blob, gender)
+            self.assertNotIn("рюкзак", blob, gender)
+        hidden = suggest_missing_pieces(
+            {"top", "bottom", "shoes", "outerwear"},
+            season="demi",
+            occasion="walk",
+            gender="female",
+            outfit_items=outfit,
+        )
+        blob = " ".join(item["title"].lower() for item in hidden)
+        self.assertNotIn("сумк", blob)
+        self.assertNotIn("клатч", blob)
+
+    def test_store_links_quote_the_bag_query(self) -> None:
+        found = _gaps(_ready_outfit("brown"))
+        bag = next(item for item in found if "кросс-боди" in item["query"])
+        self.assertNotEqual(bag["title"].casefold(), "аксессуар")
+        with patch("services.visual_search_service.settings.admitad_uid", None):
+            for store in ("lamoda", "wildberries", "ozon"):
+                url = build_affiliate_link(store, bag["query"])
+                self.assertIn(quote_plus(bag["query"]), url or "")

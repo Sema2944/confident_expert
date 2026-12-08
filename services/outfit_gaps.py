@@ -99,6 +99,29 @@ _PLURAL_NOUNS = {"брюки", "джинсы", "ботинки", "кроссов
 
 _WARM_MARKERS = ("пальто", "пуховик", "шапк", "шарф", "утепл")
 _SPORT = {"sport", "sport_active", "sport_travel"}
+_OFFICE_OCCASIONS = {"work_office", "interview"}
+_EVENING_OCCASIONS = {"date", "party"}
+_BAG_FROM_SHOE = {"black", "brown", "camel", "beige", "navy", "gray", "white", "cream"}
+_MATTE_BAG_COLORS = {"brown", "camel", "beige"}
+_BAG_STEMS = (
+    "сумк",
+    "сумоч",
+    "шоппер",
+    "рюкзак",
+    "клатч",
+    "тоут",
+    "кроссбоди",
+    "кросс-боди",
+    "портфел",
+    "bag",
+    "handbag",
+    "backpack",
+    "clutch",
+    "tote",
+    "crossbody",
+    "cross-body",
+)
+_SHOE_NEEDLES = ("кроссов", "ботин", "туфл", "лофер", "sneaker", "boot", "shoe")
 
 
 def _search_query(base: str, gender: str | None) -> str:
@@ -225,6 +248,81 @@ def _has(items: list[dict] | None, categories: set[str], needles: tuple[str, ...
     return False
 
 
+def _bag_text(item: dict) -> str:
+    return " ".join(
+        str(item.get(key) or "")
+        for key in ("type", "display_name", "subcategory", "sub_category")
+    ).lower().replace("ё", "е")
+
+
+def _has_bag(items: list[dict] | None) -> bool:
+    """Сумка — аксессуар с целым словом из списка. «baggy» сумкой не считается."""
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category") or "").lower()
+        if category not in {"accessory", "accessories"}:
+            continue
+        blob = _bag_text(item)
+        if any(_has_term(blob, stem) for stem in _BAG_STEMS):
+            return True
+    return False
+
+
+def _bag_color(outfit: list[dict], fallback: str) -> str:
+    """Нейтральный цвет обуви образа, иначе цвет как у остальных пунктов."""
+    for item in outfit:
+        if not _has([item], {"shoes"}, _SHOE_NEEDLES):
+            continue
+        family = _family(item.get("primary_color"))
+        if family in _BAG_FROM_SHOE:
+            return family
+        return fallback
+    return fallback
+
+
+def _bag_row(
+    *,
+    color: str,
+    season_name: str,
+    occasion_name: str,
+    sport: bool,
+    gender: str | None,
+) -> dict[str, str]:
+    if occasion_name in _OFFICE_OCCASIONS:
+        noun, item, fit, material, texture = "сумка", "сумка", "тоут", "кожа", ""
+        label, tail = "Сумка тоут", "кожаная"
+    elif occasion_name in _EVENING_OCCASIONS:
+        noun, item, fit, material, texture = "клатч", "клатч", "клатч", "кожа", ""
+        label, tail = "Клатч", "кожаный"
+    elif sport:
+        noun, item, fit, material, texture = "рюкзак", "рюкзак", "спортивный", "", ""
+        label, tail = "Рюкзак", "спортивный"
+    elif season_name == "summer":
+        noun, item, fit, material, texture = "сумка", "сумка", "шоппер", "ткань", ""
+        label, tail = "Сумка шоппер", "тканевая"
+    else:
+        noun, item, fit, material = "сумка", "сумка", "кросс-боди", "кожа"
+        texture = "матовая" if color in _MATTE_BAG_COLORS else ""
+        label, tail = "Сумка кросс-боди", "кожаная"
+    word = _ru_color(color, noun)
+    title = f"{label} {word} {tail}"
+    if texture:
+        title = f"{title} {texture}"
+    return _piece(
+        item=item,
+        noun=noun,
+        color=color,
+        title=title,
+        query=title.lower(),
+        reason="сумки нет в гардеробе",
+        fit=fit,
+        material=material,
+        texture=texture,
+        gender=gender,
+    )
+
+
 def _piece(
     *,
     item: str,
@@ -293,9 +391,7 @@ def suggest_missing_pieces(
     has_bottom = bool(present & {"bottom", "dress", "onepiece"}) or _has(
         known, {"bottom", "onepiece"}, ("брюк", "джинс", "юбк", "pants", "jeans", "skirt")
     )
-    has_shoes = "shoes" in present or _has(
-        known, {"shoes"}, ("кроссов", "ботин", "туфл", "лофер", "sneaker", "boot", "shoe")
-    )
+    has_shoes = "shoes" in present or _has(known, {"shoes"}, _SHOE_NEEDLES)
 
     if season_name == "winter" and not has_outer:
         # Зимой без верха — пальто из примера владельца, не жакет.
@@ -346,6 +442,22 @@ def suggest_missing_pieces(
             query=f"шапка бини {word}",
             reason="зима, головного убора нет в гардеробе",
             fit="бини",
+            gender=gender,
+        ))
+
+    # Сумка только у женщины и только когда гардероб известен целиком.
+    # Ремень и шарф её не отменяют. Пальто и зимняя шапка стоят раньше и не вытесняются.
+    if (
+        gender == "female"
+        and wardrobe is not None
+        and not _has_bag(wardrobe)
+        and not _has_bag(outfit)
+    ):
+        add(_bag_row(
+            color=_bag_color(outfit, color),
+            season_name=season_name,
+            occasion_name=occasion_name,
+            sport=sport,
             gender=gender,
         ))
 
