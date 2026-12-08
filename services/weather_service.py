@@ -38,9 +38,14 @@ def cache_key(city: str | None, lat: float, lon: float) -> str:
     return f"coord:{lat:.2f},{lon:.2f}"
 
 
+# Снимок для стилиста: тот же ключ и те же 30 минут, отдельно от кэша одной температуры.
+_snapshot_cache: dict[str, tuple[dict, datetime]] = {}
+
+
 def clear_weather_cache() -> None:
     global _last_refresh_at
     _weather_cache.clear()
+    _snapshot_cache.clear()
     _last_refresh_at = None
 
 
@@ -116,6 +121,149 @@ async def get_current_temperature(
         logger.info("Weather for %s uses last reading from today", key)
         return cached[0]
     return None
+
+
+def _wmo_is_rain(code: int) -> bool:
+    """Коды WMO: морось, дождь, ливень, гроза. Иначе осадков в этом коде нет."""
+    return 51 <= code <= 67 or 80 <= code <= 82 or 95 <= code <= 99
+
+
+def _as_float(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _read_open_meteo_snapshot(client: httpx.AsyncClient, lat: float, lon: float) -> dict:
+    """Поля current Open-Meteo. current_weather их не содержит — см. отчёт.
+
+    current_weather отдаёт temperature, windspeed (км/ч), weathercode, winddirection, time, is_day.
+    Ощущаемой температуры и осадков в миллиметрах там нет.
+    Запрос current= просит temperature_2m, apparent_temperature, precipitation,
+    weather_code и wind_speed_10m в м/с. Если поля нет в ответе — остаётся None.
+    """
+    resp = await client.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
+            "wind_speed_unit": "ms",
+        },
+    )
+    resp.raise_for_status()
+    current = (resp.json() or {}).get("current") or {}
+    temp = _as_float(current.get("temperature_2m"))
+    if temp is None:
+        raise ValueError("open-meteo current has no temperature")
+    feels = _as_float(current.get("apparent_temperature"))
+    wind = _as_float(current.get("wind_speed_10m"))
+    precip = _as_float(current.get("precipitation"))
+    code = current.get("weather_code")
+    rain: bool | None
+    if precip is not None:
+        rain = precip > 0
+    elif code is not None:
+        rain = _wmo_is_rain(int(code))
+    else:
+        rain = None
+    return {
+        "temp_c": temp,
+        "feels_like_c": feels,
+        "rain": rain,
+        "wind_ms": wind,
+        "source": "open-meteo",
+    }
+
+
+async def _read_open_meteo_current_weather(client: httpx.AsyncClient, lat: float, lon: float) -> dict:
+    """Запасной разбор того же current_weather, что читает _read_open_meteo."""
+    resp = await client.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={"latitude": lat, "longitude": lon, "current_weather": "true"},
+    )
+    resp.raise_for_status()
+    data = resp.json()["current_weather"]
+    wind_kmh = _as_float(data.get("windspeed"))
+    code = data.get("weathercode")
+    return {
+        "temp_c": float(data["temperature"]),
+        "feels_like_c": None,
+        "rain": _wmo_is_rain(int(code)) if code is not None else None,
+        "wind_ms": (wind_kmh / 3.6) if wind_kmh is not None else None,
+        "source": "open-meteo",
+    }
+
+
+async def _read_wttr_snapshot(client: httpx.AsyncClient, lat: float, lon: float) -> dict:
+    resp = await client.get(
+        f"https://wttr.in/{lat},{lon}",
+        params={"format": "j1"},
+        headers={"User-Agent": "wardrobe-bot"},
+    )
+    resp.raise_for_status()
+    row = resp.json()["current_condition"][0]
+    precip = _as_float(row.get("precipMM"))
+    wind_kmh = _as_float(row.get("windspeedKmph"))
+    return {
+        "temp_c": float(row["temp_C"]),
+        "feels_like_c": _as_float(row.get("FeelsLikeC")),
+        "rain": (precip > 0) if precip is not None else None,
+        "wind_ms": (wind_kmh / 3.6) if wind_kmh is not None else None,
+        "source": "wttr.in",
+    }
+
+
+async def get_weather_snapshot(user_id: int) -> dict | None:
+    """Градусы, ощущение, дождь и ветер. None, если города нет или сеть молчит.
+
+    Ключи: temp_c, feels_like_c, rain, wind_ms, source. Чего источник не отдал — None.
+    """
+    try:
+        from bot.storage import get_user_location
+
+        city, lat, lon = await get_user_location(user_id)
+    except Exception as exc:
+        logger.warning("Weather snapshot location failed for user %s: %s", user_id, type(exc).__name__)
+        return None
+    city_name = (city or "").strip()
+    if not city_name and lat is None and lon is None:
+        return None
+    if lat is None or lon is None:
+        lat, lon = CITY_COORDS.get(city_name.lower().replace("ё", "е"), DEFAULT_COORDS)
+    key = cache_key(city_name, float(lat), float(lon))
+    now = datetime.now()
+    cached = _snapshot_cache.get(key)
+    if cached and now - cached[1] < _CACHE_TTL and _same_day(cached[1], now):
+        return dict(cached[0])
+
+    snapshot: dict | None = None
+    try:
+        async with httpx.AsyncClient(timeout=SOURCE_TIMEOUT) as client:
+            try:
+                snapshot = await _read_open_meteo_snapshot(client, float(lat), float(lon))
+            except Exception as exc:
+                logger.warning("Open-Meteo snapshot failed for %s: %s", key, type(exc).__name__)
+            if snapshot is None:
+                try:
+                    snapshot = await _read_open_meteo_current_weather(client, float(lat), float(lon))
+                except Exception as exc:
+                    logger.warning("Open-Meteo current_weather snapshot failed for %s: %s", key, type(exc).__name__)
+            if snapshot is None:
+                try:
+                    snapshot = await _read_wttr_snapshot(client, float(lat), float(lon))
+                    logger.info("Weather snapshot for %s taken from wttr.in", key)
+                except Exception as exc:
+                    logger.warning("wttr.in snapshot failed for %s: %s", key, type(exc).__name__)
+    except Exception as exc:
+        logger.warning("Weather snapshot client failed for %s: %s", key, type(exc).__name__)
+    if snapshot is None:
+        return None
+    _snapshot_cache[key] = (dict(snapshot), now)
+    return dict(snapshot)
 
 
 def temperature_to_season(temp: float) -> str:
