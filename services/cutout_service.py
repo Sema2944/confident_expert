@@ -223,6 +223,125 @@ def _run_model(tensor):
     return output
 
 
+# Замкнутый просвет цвета фона (щель между штанинами). Пороги консервативные.
+_BG_BORDER_PX = 2
+_BG_COLOR_DISTANCE = 26.0
+_GAP_MIN_PIXELS = 64
+_GAP_MAX_FRACTION = 0.08
+
+
+def _border_median(rgb, border: int):
+    import numpy as np
+
+    height, width = rgb.shape[:2]
+    edge = max(1, min(border, height // 2, width // 2))
+    strips = [
+        rgb[:edge, :, :],
+        rgb[height - edge:, :, :],
+        rgb[edge:height - edge, :edge, :],
+        rgb[edge:height - edge, width - edge:, :],
+    ]
+    pixels = np.concatenate([part.reshape(-1, 3) for part in strips if part.size], axis=0)
+    median = np.median(pixels.astype("float32"), axis=0)
+    return median
+
+
+def _outside_transparent(transparent):
+    """Прозрачные пиксели, до которых можно дойти от края картинки."""
+    import numpy as np
+
+    height, width = transparent.shape
+    outside = np.zeros((height, width), dtype=bool)
+    outside[0, :] = transparent[0, :]
+    outside[-1, :] = transparent[-1, :]
+    outside[:, 0] |= transparent[:, 0]
+    outside[:, -1] |= transparent[:, -1]
+    for _ in range(max(height, width)):
+        nxt = outside.copy()
+        nxt[1:, :] |= outside[:-1, :]
+        nxt[:-1, :] |= outside[1:, :]
+        nxt[:, 1:] |= outside[:, :-1]
+        nxt[:, :-1] |= outside[:, 1:]
+        nxt &= transparent
+        if np.array_equal(nxt, outside):
+            return outside
+        outside = nxt
+    return outside
+
+
+def _label_components(mask):
+    """4-связные области. 0 — фон, дальше номера областей."""
+    import numpy as np
+
+    height, width = mask.shape
+    labels = np.zeros((height, width), dtype=np.int32)
+    current = 0
+    ys, xs = np.where(mask)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if labels[y0, x0]:
+            continue
+        current += 1
+        stack = [(y0, x0)]
+        labels[y0, x0] = current
+        while stack:
+            y, x = stack.pop()
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < height and 0 <= nx < width and mask[ny, nx] and not labels[ny, nx]:
+                    labels[ny, nx] = current
+                    stack.append((ny, nx))
+    return labels, current
+
+
+def _clear_closed_background_gaps(rgb, alpha):
+    """Делает прозрачными только внутренние замкнутые просветы цвета фона.
+
+    Край картинки и области, которые соприкасаются с уже прозрачным фоном, не трогает.
+    Маленький шум и слишком большую площадь (светлая вещь) оставляет как есть.
+    """
+    import numpy as np
+
+    if alpha.ndim != 2 or rgb.ndim != 3 or rgb.shape[:2] != alpha.shape:
+        return alpha
+    opaque = alpha > 0.5
+    opaque_count = int(opaque.sum())
+    if opaque_count == 0:
+        return alpha
+    background = _border_median(rgb, _BG_BORDER_PX)
+    distance = np.sqrt(((rgb.astype("float32") - background) ** 2).sum(axis=2))
+    close = distance <= _BG_COLOR_DISTANCE
+    outside = _outside_transparent(~opaque)
+    labels, count = _label_components(opaque & close)
+    if count == 0:
+        return alpha
+    height, width = alpha.shape
+    border = np.zeros((height, width), dtype=bool)
+    border[0, :] = True
+    border[-1, :] = True
+    border[:, 0] = True
+    border[:, -1] = True
+    cleaned = alpha.copy()
+    removed = 0
+    max_pixels = int(opaque_count * _GAP_MAX_FRACTION)
+    for label_id in range(1, count + 1):
+        component = labels == label_id
+        area = int(component.sum())
+        if area < _GAP_MIN_PIXELS or area > max_pixels or removed + area > max_pixels:
+            continue
+        if np.any(component & border):
+            continue
+        ring = np.zeros_like(component)
+        ring[1:, :] |= component[:-1, :]
+        ring[:-1, :] |= component[1:, :]
+        ring[:, 1:] |= component[:, :-1]
+        ring[:, :-1] |= component[:, 1:]
+        ring &= ~component
+        if np.any(ring & outside) or np.any(ring & border):
+            continue
+        cleaned[component] = 0.0
+        removed += area
+    return cleaned
+
+
 def cutout_png(image_bytes: bytes) -> tuple[bytes | None, str]:
     """PNG с прозрачностью или (None, failed). Исключения наружу не выпускает вызывающий async-слой."""
     import numpy as np
@@ -243,6 +362,8 @@ def cutout_png(image_bytes: bytes) -> tuple[bytes | None, str]:
     ratio = float((alpha > 0.5).mean())
     if ratio < 0.03 or ratio > 0.97:
         return None, "failed"
+    alpha = _clear_closed_background_gaps(np.asarray(image), alpha)
+    mask_image = Image.fromarray((np.clip(alpha, 0, 1) * 255).astype("uint8"), mode="L")
     rgba = image.convert("RGBA")
     rgba.putalpha(mask_image)
     ys, xs = np.where(alpha > 0.04)
