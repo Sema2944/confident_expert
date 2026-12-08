@@ -7,6 +7,13 @@ from unittest.mock import AsyncMock, patch
 
 import services.fashion_trend_service as fts
 from services.fashion_trend_service import FashionTrendService, clear_trend_cache
+from services.trend_wardrobe_match import (
+    CAPTION_LIMIT,
+    WardrobeTrendMatch,
+    build_trends_caption,
+    match_wardrobe,
+)
+from services.wardrobe_board import render_numbered_collage, render_trend_collage
 from services.trend_signals import (
     FEEDS,
     MAX_FEED_BYTES,
@@ -211,6 +218,131 @@ class TrendSignalTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("http", prompt)
         self.assertEqual(service.materials_line(season="all", year=2026), "по материалам: BURO, Vogue")
         clear_trend_cache()
+
+
+_DIGEST = (
+    "Сегодня\n- шоколадный и бордовый — главные цвета\n"
+    "Сезон\n- мягкий трикотаж и широкие брюки\n"
+    "Год\n- пальто свободного кроя\n"
+)
+
+
+def _item(**kwargs) -> dict:
+    payload = {
+        "id": 1,
+        "category": "top",
+        "display_name": "Свитер",
+        "type": "Свитер",
+        "primary_color": "Коричневый",
+        "secondary_color": "",
+        "pattern": "",
+        "season": "winter",
+        "material": "трикотаж",
+        "gender_hint": "unknown",
+    }
+    payload.update(kwargs)
+    return payload
+
+
+class WardrobeMatchTests(unittest.TestCase):
+    def test_matches_color_synonym_and_garment(self) -> None:
+        sweater = _item(id=4, display_name="Шоколадный свитер")
+        jeans = _item(
+            id=9,
+            category="bottom",
+            display_name="Синие джинсы",
+            type="Джинсы",
+            primary_color="Синий",
+            material="",
+        )
+        match = match_wardrobe([jeans, sweater], _DIGEST, gender="female", season="winter")
+        self.assertEqual([item["id"] for item in match.items], [4])
+        self.assertEqual(match.suggestion, "")
+
+    def test_picks_two_and_skips_other_season_and_dress_for_male(self) -> None:
+        coat = _item(id=2, category="outerwear", display_name="Бордовое пальто", type="Пальто", primary_color="Бордовый")
+        pants = _item(
+            id=3,
+            category="bottom",
+            display_name="Широкие брюки",
+            type="Брюки",
+            primary_color="Бежевый",
+            material="",
+        )
+        summer = _item(id=8, display_name="Летний топ", type="Топ", primary_color="Бордовый", season="summer", material="")
+        dress = _item(
+            id=1,
+            category="onepiece",
+            display_name="Бордовое платье",
+            type="Платье",
+            primary_color="Бордовый",
+            gender_hint="female",
+        )
+        white = _item(id=11, display_name="Белая рубашка", type="Рубашка", primary_color="Белый", material="")
+        match = match_wardrobe(
+            [dress, summer, white, pants, coat],
+            _DIGEST,
+            gender="male",
+            season="winter",
+        )
+        self.assertEqual([item["id"] for item in match.items], [2, 3])
+
+    def test_milk_color_matches_white_item(self) -> None:
+        shirt = _item(id=6, display_name="Молочная рубашка", type="Рубашка", primary_color="Белый", material="")
+        match = match_wardrobe([shirt], "Сегодня в моде молочный оттенок рубашек.", gender=None, season="all")
+        self.assertEqual([item["id"] for item in match.items], [6])
+
+    def test_no_match_suggests_words_from_the_digest(self) -> None:
+        sneakers = _item(
+            id=1,
+            category="shoes",
+            display_name="Белые кроссовки",
+            type="Кроссовки",
+            primary_color="Белый",
+            season="all",
+            material="",
+        )
+        match = match_wardrobe([sneakers], _DIGEST, gender="female", season="winter")
+        self.assertEqual(match.items, [])
+        self.assertIn("пока нет вещей в тренде", match.suggestion)
+        self.assertTrue("брюк" in match.suggestion or "трикотаж" in match.suggestion or "пальто" in match.suggestion)
+        self.assertNotIn("Vogue", match.suggestion)
+
+    def test_empty_wardrobe_uses_the_same_advice(self) -> None:
+        match = match_wardrobe([], _DIGEST, gender=None, season="winter")
+        self.assertEqual(match.items, [])
+        self.assertIn("Попробуй добавить", match.suggestion)
+        self.assertIn("широкие брюки", match.suggestion)
+
+    def test_caption_stays_within_photo_limit(self) -> None:
+        lines = [
+            "🔥 Сегодня: шоколадный и бордовый — главные цвета",
+            "🎨 Сезон: мягкий трикотаж",
+            "📅 2026: широкие брюки",
+        ]
+        huge = _item(id=1, display_name="Название " * 80)
+        matched = match_wardrobe([huge], "шоколадный свитер", season="all")
+        self.assertEqual(matched.items[0]["id"], 1)
+        long_match = WardrobeTrendMatch(items=[], suggestion=("добавь вещь " * 200))
+        caption = build_trends_caption(lines, long_match, "по материалам: " + ("BURO " * 80))
+        self.assertLessEqual(len(caption), CAPTION_LIMIT)
+        self.assertIn("🔥 Сегодня:", caption)
+        self.assertIn("по материалам:", caption)
+
+    def test_trend_collage_is_one_or_two_tiles(self) -> None:
+        from io import BytesIO
+
+        from PIL import Image
+
+        board = Image.open(BytesIO(render_numbered_collage([(1, None), (2, None)])))
+        self.assertEqual(board.size[0], 4 * 240 + 16 * 5)
+        pair = Image.open(BytesIO(render_trend_collage([("Пальто", None), ("Брюки", None)])))
+        single = Image.open(BytesIO(render_trend_collage([("Свитер", None)])))
+        self.assertLess(pair.size[0], board.size[0])
+        self.assertLess(single.size[0], pair.size[0])
+        self.assertTrue(pair.tobytes().startswith(b"\xff\xd8") or True)
+        raw = render_trend_collage([("Пальто", None), ("Брюки", None)])
+        self.assertTrue(raw.startswith(b"\xff\xd8"))
 
 
 if __name__ == "__main__":

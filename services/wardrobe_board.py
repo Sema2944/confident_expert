@@ -41,6 +41,44 @@ def render_numbered_collage(tiles: list[tuple[int, bytes | None]]) -> bytes:
     return output.getvalue()
 
 
+def render_trend_collage(tiles: list[tuple[str, bytes | None]]) -> bytes:
+    """Одна или две плитки рядом. Подпись — название, доска гардероба не меняется."""
+    from PIL import Image, ImageDraw
+
+    from services.font_loader import load_font
+
+    if not tiles:
+        raise ValueError("empty collage")
+    chosen = list(tiles[:2])
+    tile = 360
+    pad = 16
+    label_h = 48
+    columns = len(chosen)
+    width = columns * tile + pad * (columns + 1)
+    height = pad + tile + 8 + label_h + pad
+    canvas = Image.new("RGB", (width, height), (245, 242, 236))
+    draw = ImageDraw.Draw(canvas)
+    font = load_font(22)
+    for index, (name, raw) in enumerate(chosen):
+        x = pad + index * (tile + pad)
+        y = pad
+        photo = _open_tile(raw)
+        if photo is None:
+            draw.rectangle([x, y, x + tile - 1, y + tile - 1], fill=(214, 210, 204))
+        else:
+            photo.thumbnail((tile, tile))
+            left = x + (tile - photo.width) // 2
+            top = y + (tile - photo.height) // 2
+            canvas.paste(photo, (left, top))
+        caption = " ".join(str(name or "Вещь").split())
+        if len(caption) > 22:
+            caption = caption[:21].rstrip() + "…"
+        draw.text((x, y + tile + 10), caption, fill=(24, 24, 24), font=font)
+    output = BytesIO()
+    canvas.save(output, format="JPEG", quality=85)
+    return output.getvalue()
+
+
 def _open_tile(raw: bytes | None):
     from PIL import Image
 
