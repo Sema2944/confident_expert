@@ -41,6 +41,16 @@ def render_numbered_collage(tiles: list[tuple[int, bytes | None]]) -> bytes:
     return output.getvalue()
 
 
+def trend_tile_caption(name: str | None) -> str:
+    """Подпись плитки. Общее «Вещь» не рисуем: тип уже должен прийти в названии."""
+    caption = " ".join(str(name or "").split())
+    if caption.lower() in {"", "вещь", "unknown", "none", "null"}:
+        return ""
+    if len(caption) > 22:
+        return caption[:21].rstrip() + "…"
+    return caption
+
+
 def render_trend_collage(tiles: list[tuple[str, bytes | None]]) -> bytes:
     """Одна или две плитки рядом. Подпись — название, доска гардероба не меняется."""
     from PIL import Image, ImageDraw
@@ -70,10 +80,9 @@ def render_trend_collage(tiles: list[tuple[str, bytes | None]]) -> bytes:
             left = x + (tile - photo.width) // 2
             top = y + (tile - photo.height) // 2
             canvas.paste(photo, (left, top))
-        caption = " ".join(str(name or "Вещь").split())
-        if len(caption) > 22:
-            caption = caption[:21].rstrip() + "…"
-        draw.text((x, y + tile + 10), caption, fill=(24, 24, 24), font=font)
+        caption = trend_tile_caption(name)
+        if caption:
+            draw.text((x, y + tile + 10), caption, fill=(24, 24, 24), font=font)
     output = BytesIO()
     canvas.save(output, format="JPEG", quality=85)
     return output.getvalue()
