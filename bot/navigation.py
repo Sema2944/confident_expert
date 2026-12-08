@@ -48,6 +48,7 @@ STALE_REPLY_TEXTS: tuple[str, ...] = (
 )
 
 USER_ERROR_TEXT = "Сервис отвечает медленно, попробуй ещё раз через минуту"
+USER_ERROR_TEXT_GENERIC = "Не получилось, попробуй ещё раз через минуту"
 MENU_UPDATED_TEXT = "Меню обновилось"
 
 
