@@ -8,12 +8,18 @@ import httpx
 from PIL import Image
 
 from services.outfit_visualization_service import (
+    _DO_NOT_CHANGE_GARMENTS,
     _MANNEQUIN_FRAME,
+    _build_edit_prompt,
     _build_mannequin_prompt,
     _horizontal_collage,
     _jpeg_max_side,
     _should_retry_edits_with_collage,
+    cutout_on_white,
+    describe_items_for_mannequin,
+    garment_attribute_line,
     generate_mannequin_image,
+    mannequin_user_caption,
 )
 
 _BFL_SMALL_REFERENCE = (
@@ -104,6 +110,8 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
                 references=self.references,
             )
         self.assertEqual(image, b"hello")
+        self.assertEqual(image.path, "edits")
+        self.assertEqual(image.references, 2)
         self.assertEqual(len(client.calls), 1)
         call = client.calls[0]
         self.assertTrue(call["url"].endswith("/images/edits"))
@@ -118,6 +126,7 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("content-type", call["headers"])
         self.assertIn("category: top, bottom", call["data"]["prompt"])
         self.assertIn(_MANNEQUIN_FRAME, call["data"]["prompt"])
+        self.assertIn(_DO_NOT_CHANGE_GARMENTS, call["data"]["prompt"])
         self.assertTrue(call["files"][0][1][1].startswith(b"\xff\xd8"))
 
     async def test_second_edit_400_falls_back_to_generations(self) -> None:
@@ -158,6 +167,8 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
                 references=self.references,
             )
         self.assertEqual(image, b"hello")
+        self.assertEqual(image.path, "generations")
+        self.assertEqual(image.references, 0)
         self.assertEqual(len(client.calls), 1)
         self.assertTrue(client.calls[0]["url"].endswith("/images/generations"))
 
@@ -198,10 +209,82 @@ class MannequinEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item[0] for item in client.calls[1]["files"]], ["image"])
 
     def test_text_prompt_fills_the_frame_without_color_lock(self) -> None:
+        """Старый запрет слов COLOR LOCK оставлен. Новый запрет — отдельной фразой про крой."""
         prompt = _build_mannequin_prompt("teal turtleneck")
+        edit = _build_edit_prompt("teal turtleneck", ["top", "bottom"])
         self.assertIn(_MANNEQUIN_FRAME, prompt)
         self.assertNotIn("COLOR LOCK", prompt)
+        self.assertNotIn("COLOR LOCK", edit)
         self.assertNotIn("hex", prompt.lower())
+        self.assertIn(_DO_NOT_CHANGE_GARMENTS, prompt)
+        self.assertIn(_DO_NOT_CHANGE_GARMENTS, edit)
+
+    def test_attribute_line_uses_saved_fields_and_skips_unknown(self) -> None:
+        line = garment_attribute_line([
+            {
+                "category": "top",
+                "type": "shirt",
+                "primary_color": "olive",
+                "secondary_color": "gray",
+                "pattern": "vertical stripes",
+                "pattern_scale": "thin",
+                "fit_volume": "relaxed",
+                "length": "unknown",
+                "material": "unknown",
+                "lightness": "unknown",
+            },
+            {
+                "category": "bottom",
+                "type": "jeans",
+                "primary_color": "blue",
+                "pattern": "unknown",
+                "fit_volume": "relaxed",
+                "length": "high rise",
+                "material": "denim",
+            },
+            {"category": "shoes", "type": "unknown", "primary_color": "unknown"},
+        ])
+        self.assertIn("top: olive-gray shirt, thin vertical stripes, relaxed fit", line)
+        self.assertIn("bottom: blue jeans, relaxed fit, high rise, denim", line)
+        self.assertNotIn("unknown", line.lower())
+        self.assertNotIn("shoes", line)
+        prompt = _build_mannequin_prompt("outfit", garment_lock=line)
+        edit = _build_edit_prompt("outfit", ["top"], garment_lock=line)
+        self.assertIn(line, prompt)
+        self.assertIn(line, edit)
+
+    def test_caption_marks_only_the_text_path(self) -> None:
+        from services.outfit_visualization_service import MannequinImage
+
+        edits = MannequinImage(b"img", "edits", 2)
+        text = MannequinImage(b"img", "generations", 0)
+        self.assertTrue(mannequin_user_caption(edits).startswith("Твой образ на манекене"))
+        self.assertNotIn("стилизация", mannequin_user_caption(edits))
+        self.assertIn("Это стилизация по описанию", mannequin_user_caption(text))
+        self.assertIn("Цвет и крой могут немного отличаться", mannequin_user_caption(text))
+
+    async def test_cutout_reference_is_placed_on_white(self) -> None:
+        source = Image.new("RGBA", (8, 6), (0, 0, 0, 0))
+        source.putpixel((3, 2), (20, 90, 40, 255))
+        raw = BytesIO()
+        source.save(raw, format="PNG")
+        bot = AsyncMock()
+        with patch("services.s3_storage_service.s3_service.get_cutout", return_value=raw.getvalue()), patch(
+            "services.outfit_visualization_service.settings.ai_api_key",
+            "",
+        ):
+            brief = await describe_items_for_mannequin(
+                bot,
+                {"top": ["file-1"]},
+                wardrobe_items=[{"id": 7, "telegram_file_id": "file-1", "category": "top"}],
+                user_id=4,
+            )
+        bot.get_file.assert_not_called()
+        self.assertEqual(len(brief.references), 1)
+        placed = Image.open(BytesIO(brief.references[0][1])).convert("RGB")
+        self.assertEqual(placed.getpixel((0, 0)), (255, 255, 255))
+        self.assertEqual(placed.getpixel((3, 2)), (20, 90, 40))
+        self.assertEqual(cutout_on_white(raw.getvalue())[:8], b"\x89PNG\r\n\x1a\n")
 
     def test_prompt_is_one_figure_not_a_pair(self) -> None:
         from services.outfit_visualization_service import _build_edit_prompt

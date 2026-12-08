@@ -47,7 +47,13 @@ from services.outfit_generation_service import (
 )
 from services.outfit_service import OutfitImageService
 from services.outfit_text_check import WINTER_OFFICE_FEW_WARM
-from services.outfit_visualization_service import describe_items_for_mannequin, generate_mannequin_image
+from services.outfit_visualization_service import (
+    TEXT_ONLY_CAPTION,
+    describe_items_for_mannequin,
+    garment_attribute_line,
+    generate_mannequin_image,
+    mannequin_user_caption,
+)
 from services.stylist_rules import explain_score, score_outfit, show_threshold, suggest_one_swap
 from services.visual_search_service import STORES, build_affiliate_link
 from bot.utils.retry import safe_answer_photo
@@ -154,6 +160,41 @@ def _collect_outfit_file_ids(items_payload: dict[str, list[str]]) -> list[str]:
     for category in category_order:
         file_ids.extend(items_payload.get(category, []))
     return file_ids
+
+
+async def _send_text_only_mannequin(message, image: bytes, items_payload: dict, user_id: int) -> None:
+    """Картинка только по тексту: честная подпись и коллаж настоящих вещей."""
+    await safe_answer_photo(
+        message,
+        photo=BufferedInputFile(image, filename="outfit_visualization.png"),
+        caption=TEXT_ONLY_CAPTION,
+    )
+    await _attach_real_cutout_collage(message, items_payload, user_id)
+
+
+async def _attach_real_cutout_collage(message, items_payload: dict, user_id: int) -> None:
+    s3_items = None
+    try:
+        items = await get_items(user_id)
+        s3_items = _s3_item_map(items, user_id) or None
+    except Exception:
+        logging.exception("Failed to load wardrobe for the real-items collage")
+    try:
+        collage = await outfit_image_service.render_outfit_image(
+            bot=getattr(message, "bot", None),
+            items_payload=items_payload,
+            s3_items=s3_items,
+        )
+    except Exception:
+        logging.exception("Failed to render real-items collage")
+        return
+    if not collage:
+        return
+    await safe_answer_photo(
+        message,
+        photo=BufferedInputFile(collage, filename="real_items.png"),
+        caption="Твои настоящие вещи",
+    )
 
 
 def _s3_item_map(items: list[dict], user_id: int) -> dict[str, tuple]:
@@ -817,7 +858,19 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
 
         await callback.message.answer("Собираю образ на манекене… Это займёт 15–30 секунд.")
 
-        brief = await describe_items_for_mannequin(callback.message.bot, items_payload)
+        wardrobe: list[dict] = []
+        try:
+            wardrobe = await get_items(callback.from_user.id)
+        except Exception:
+            logging.exception("Failed to load wardrobe for mannequin")
+        outfit_items = _items_from_payload(wardrobe, items_payload)
+        garment_lock = garment_attribute_line(outfit_items)
+        brief = await describe_items_for_mannequin(
+            callback.message.bot,
+            items_payload,
+            wardrobe_items=wardrobe,
+            user_id=callback.from_user.id,
+        )
         description = brief.description
         if not description and not brief.references:
             # Fallback на старый метод
@@ -825,9 +878,8 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             if image_prompt:
                 generated = await image_service.generate_image(image_prompt)
                 if generated:
-                    await callback.message.answer("Это стилизация по описанию. Вещи могут немного отличаться от ваших.")
-                    await safe_answer_photo(callback.message,
-                        photo=BufferedInputFile(generated, filename="outfit_visualization.png"),
+                    await _send_text_only_mannequin(
+                        callback.message, generated, items_payload, callback.from_user.id,
                     )
                     await _log_outfit_event("outfit_visualize", callback.message, user_id=callback.from_user.id)
                     return
@@ -839,6 +891,7 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             is_premium=is_premium,
             references=brief.references,
             gender=_fit_gender(await _viewer_gender(state, callback.from_user.id)),
+            garment_lock=garment_lock,
         )
         if not mannequin_image:
             # Fallback 1: коллаж из реальных фото
@@ -872,9 +925,8 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             if image_prompt and description:
                 generated = await image_service.generate_image(image_prompt)
                 if generated:
-                    await callback.message.answer("Это стилизация по описанию. Вещи могут немного отличаться от ваших.")
-                    await safe_answer_photo(callback.message,
-                        photo=BufferedInputFile(generated, filename="outfit_visualization.png"),
+                    await _send_text_only_mannequin(
+                        callback.message, generated, items_payload, callback.from_user.id,
                     )
                     await _log_outfit_event("outfit_visualize", callback.message, user_id=callback.from_user.id)
                     return
@@ -892,8 +944,14 @@ async def visualize_outfit(callback: CallbackQuery, state: FSMContext) -> None:
             remaining_note = f"\n\nОсталось {left} бесплатных манекенов"
         await safe_answer_photo(callback.message,
             photo=BufferedInputFile(mannequin_image, filename="mannequin_outfit.png"),
-            caption=f"Твой образ на манекене{quality_note}{remaining_note}",
+            caption=mannequin_user_caption(
+                mannequin_image,
+                quality_note=quality_note,
+                remaining_note=remaining_note,
+            ),
         )
+        if getattr(mannequin_image, "path", "edits") == "generations":
+            await _attach_real_cutout_collage(callback.message, items_payload, callback.from_user.id)
         await _log_outfit_event(
             "outfit_visualize", callback.message, user_id=callback.from_user.id, premium=is_premium
         )

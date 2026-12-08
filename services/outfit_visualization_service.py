@@ -37,6 +37,146 @@ _MANNEQUIN_FRAME = (
     "about 90% of image height, minimal empty margins"
 )
 
+# Жёсткий запрет для обоих промптов: и edits, и текстовая генерация.
+_DO_NOT_CHANGE_GARMENTS = (
+    "Do not change the color, shade, pattern, cut or fit of any garment. "
+    "Wide-leg stays wide-leg, straight stays straight. "
+    "Do not replace a garment with a similar one."
+)
+
+TEXT_ONLY_CAPTION = (
+    "Это стилизация по описанию. Цвет и крой могут немного отличаться. "
+    "Рядом — твои настоящие вещи."
+)
+
+_SKIP_ATTR = {"", "unknown", "none", "null", "n/a", "-"}
+
+
+class MannequinImage(bytes):
+    """Картинка и путь, которым она получена: edits или generations."""
+
+    path: str
+    references: int
+
+    def __new__(cls, data: bytes, path: str, references: int):
+        image = bytes.__new__(cls, data)
+        image.path = path
+        image.references = int(references)
+        return image
+
+
+def _known_attr(value: object) -> str:
+    text = " ".join(str(value or "").replace("_", " ").split())
+    return "" if text.lower() in _SKIP_ATTR else text
+
+
+def garment_attribute_line(items: list[dict] | None) -> str:
+    """Цвет, узор и крой из базы, по одной короткой фразе на вещь. unknown пропускаем."""
+    parts: list[str] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        bits: list[str] = []
+        color = _known_attr(item.get("primary_color"))
+        secondary = _known_attr(item.get("secondary_color"))
+        kind = _known_attr(item.get("type"))
+        color_name = f"{color}-{secondary}" if color and secondary else color
+        lead = " ".join(part for part in (color_name, kind) if part)
+        if lead:
+            bits.append(lead)
+        pattern = _known_attr(item.get("pattern"))
+        scale = _known_attr(item.get("pattern_scale"))
+        if pattern and pattern.lower() not in {"none", "solid", "plain"}:
+            if scale and scale.lower() != "none":
+                bits.append(f"{scale} {pattern}")
+            else:
+                bits.append(pattern)
+        fit = _known_attr(item.get("fit_volume"))
+        if fit:
+            lowered = fit.lower()
+            bits.append(fit if lowered == "oversized" or "fit" in lowered else f"{fit} fit")
+        length = _known_attr(item.get("length"))
+        if length and length.lower() != "none":
+            bits.append(length)
+        material = _known_attr(item.get("material"))
+        if material:
+            bits.append(material)
+        lightness = _known_attr(item.get("lightness"))
+        if lightness:
+            bits.append(f"{lightness} lightness")
+        if not bits:
+            continue
+        slot = _known_attr(item.get("category")) or "garment"
+        parts.append(f"{slot}: {', '.join(bits)}")
+    return "; ".join(parts)
+
+
+def _with_garment_lock(prompt: str, garment_lock: str = "") -> str:
+    parts = [prompt.strip()]
+    lock = " ".join((garment_lock or "").split())
+    if lock:
+        parts.append(lock)
+    parts.append(_DO_NOT_CHANGE_GARMENTS)
+    return "\n".join(parts)
+
+
+def mannequin_user_caption(
+    image: bytes | None,
+    *,
+    quality_note: str = "",
+    remaining_note: str = "",
+) -> str:
+    """Без метки пути подпись прежняя: так старые ответы не получают пометку стилизации."""
+    if getattr(image, "path", "edits") == "generations":
+        return f"{TEXT_ONLY_CAPTION}{quality_note}{remaining_note}"
+    return f"Твой образ на манекене{quality_note}{remaining_note}"
+
+
+def _mark_mannequin(data: bytes, path: str, references: int) -> MannequinImage:
+    logger.info("mannequin image path=%s references=%s", path, references)
+    return MannequinImage(data, path, references)
+
+
+def cutout_on_white(png_bytes: bytes) -> bytes | None:
+    """Вырезка на белом фоне. Исходные пиксели не пересчитываем, только подложка."""
+    try:
+        image = Image.open(BytesIO(png_bytes)).convert("RGBA")
+        background = Image.new("RGB", image.size, (255, 255, 255))
+        background.paste(image, mask=image.getchannel("A"))
+        buf = BytesIO()
+        background.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        logger.exception("Failed to place cutout on white")
+        return None
+
+
+def _items_by_file_id(items: list[dict] | None) -> dict[str, dict]:
+    mapped: dict[str, dict] = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        for key in ("processed_file_id", "telegram_file_id"):
+            file_id = item.get(key)
+            if isinstance(file_id, str) and file_id:
+                mapped[file_id] = item
+    return mapped
+
+
+def _cutout_reference(item: dict | None, user_id: int | None) -> bytes | None:
+    if not item or item.get("id") is None or not user_id:
+        return None
+    try:
+        from services.s3_storage_service import s3_service
+
+        raw = s3_service.get_cutout(int(user_id), int(item["id"]))
+    except Exception:
+        logger.exception("Failed to read cutout for mannequin reference")
+        return None
+    if not raw:
+        return None
+    return cutout_on_white(raw) or raw
+
 
 def _figure_line(gender: str | None) -> str:
     """Посадка фигуры. Без выбранного пола не подставляем женский силуэт."""
@@ -53,9 +193,13 @@ def _figure_line(gender: str | None) -> str:
     )
 
 
-def _build_mannequin_prompt(description: str, gender: str | None = None) -> str:
+def _build_mannequin_prompt(
+    description: str,
+    gender: str | None = None,
+    garment_lock: str = "",
+) -> str:
     figure = _figure_line(gender)
-    return (
+    body = (
         "Professional fashion photography of ONE faceless white fabric-covered mannequin, "
         "one figure, not two, not a pair, standing alone, front view, facing the camera, "
         "on a clean white studio background.\n"
@@ -73,9 +217,15 @@ def _build_mannequin_prompt(description: str, gender: str | None = None) -> str:
         "- Clean white background\n"
         "- Photo-realistic quality, fashion catalog style"
     )
+    return _with_garment_lock(body, garment_lock)
 
 
-def _build_edit_prompt(description: str, categories: list[str], gender: str | None = None) -> str:
+def _build_edit_prompt(
+    description: str,
+    categories: list[str],
+    gender: str | None = None,
+    garment_lock: str = "",
+) -> str:
     listed = ", ".join(categories) if categories else "garments"
     figure = _figure_line(gender)
     prompt = (
@@ -91,7 +241,7 @@ def _build_edit_prompt(description: str, categories: list[str], gender: str | No
     hint = (description or "").strip()
     if hint:
         prompt = f"{prompt}\n\n{hint}"
-    return prompt
+    return _with_garment_lock(prompt, garment_lock)
 
 
 # ─── Шаг 1: Vision-описание ───────────────────────────────
@@ -109,6 +259,8 @@ async def describe_items_for_mannequin(
     bot,
     items_payload: dict[str, list[str]],
     extra_photos: dict[str, bytes] | None = None,
+    wardrobe_items: list[dict] | None = None,
+    user_id: int | None = None,
 ) -> MannequinBrief:
     """Шаг 1: фото вещей → vision-описание и те же байты для images/edits.
 
@@ -138,10 +290,11 @@ async def describe_items_for_mannequin(
         "Формат: пронумерованный список, по одной вещи, с её категорией."
     )}]
     references: list[tuple[str, bytes]] = []
+    by_file = _items_by_file_id(wardrobe_items)
 
     for category, file_id in slots:
-        photo_bytes = None
-        if bot is not None:
+        photo_bytes = _cutout_reference(by_file.get(file_id), user_id)
+        if not photo_bytes and bot is not None:
             try:
                 photo_bytes = await download_telegram_photo(bot, file_id)
             except Exception:
@@ -477,6 +630,7 @@ async def generate_mannequin_image(
     is_premium: bool = False,
     references: list[tuple[str, bytes]] | None = None,
     gender: str | None = None,
+    garment_lock: str = "",
 ) -> bytes | None:
     """Шаг 2: сначала images/edits по фото, иначе текстовая генерация по vision-описанию.
 
@@ -490,11 +644,16 @@ async def generate_mannequin_image(
     kind = (settings.image_model or "").lower()
     if refs and settings.image_use_references and _model_uses_reference_edits(kind):
         edited = await _edit_with_openai(
-            _build_edit_prompt(description, [category for category, _photo in refs], gender),
+            _build_edit_prompt(
+                description,
+                [category for category, _photo in refs],
+                gender,
+                garment_lock,
+            ),
             [photo for _category, photo in refs],
         )
         if edited:
-            return edited
+            return _mark_mannequin(edited, "edits", len(refs))
         if not has_description:
             logger.info("mannequin edits returned nothing and vision description is empty, skipping generations")
             return None
@@ -503,14 +662,16 @@ async def generate_mannequin_image(
         logger.info("mannequin vision description is empty, skipping generations")
         return None
 
-    prompt = _build_mannequin_prompt(description, gender)
+    prompt = _build_mannequin_prompt(description, gender, garment_lock)
     if is_premium:
         result = await _generate_with_openai(prompt)
         if result:
-            return result
-        return await _generate_with_replicate(prompt)
+            return _mark_mannequin(result, "generations", 0)
+        replicate = await _generate_with_replicate(prompt)
+        return _mark_mannequin(replicate, "generations", 0) if replicate else None
     if settings.replicate_api_token:
         result = await _generate_with_replicate(prompt)
         if result:
-            return result
-    return await _generate_with_openai(prompt)
+            return _mark_mannequin(result, "generations", 0)
+    result = await _generate_with_openai(prompt)
+    return _mark_mannequin(result, "generations", 0) if result else None
