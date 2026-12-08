@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import quote_plus, unquote_plus
 
 from bot.routers.outfits import outfit_gaps
-from services.outfit_gaps import _ru_color, suggest_missing_pieces
+from services.outfit_gaps import _family, _has, _ru_color, suggest_missing_pieces
 from services.visual_search_service import build_affiliate_link
 
 
@@ -258,3 +258,41 @@ class ColorAgreementTests(unittest.TestCase):
             wardrobe=white_items,
         )
         self.assertIn("Кроссовки белые", [item["title"] for item in sneakers])
+
+
+class WordBoundaryTests(unittest.TestCase):
+    def test_navy_blue_stays_navy(self) -> None:
+        self.assertEqual(_family("navy blue"), "navy")
+        self.assertEqual(_family("blue"), "blue")
+        self.assertEqual(_family("navy"), "navy")
+
+    def test_substrings_are_not_whole_words(self) -> None:
+        baggy = [{"category": "bottom", "type": "baggy jeans", "display_name": "baggy jeans"}]
+        capri = [{"category": "bottom", "type": "capri pants", "display_name": "capri pants"}]
+        bootcut = [{"category": "bottom", "type": "bootcut jeans", "display_name": "bootcut jeans"}]
+        self.assertFalse(_has(baggy, {"accessory", "accessories"}, ("bag", "сумк")))
+        self.assertFalse(_has(capri, {"headwear"}, ("шапк", "бини", "кепк", "beanie", "hat", "cap")))
+        self.assertFalse(_has(bootcut, {"shoes"}, ("кроссов", "ботин", "туфл", "лофер", "sneaker", "boot", "shoe")))
+        self.assertTrue(_has(
+            [{"category": "headwear", "type": "beanie", "display_name": "beanie"}],
+            {"headwear"},
+            ("beanie", "hat", "cap"),
+        ))
+        self.assertTrue(_has([{"type": "sneakers", "display_name": "sneakers"}], set(), ("sneaker",)))
+        self.assertTrue(_has([{"type": "belt", "display_name": "Ремень"}], set(), ("belt", "ремень")))
+
+    def test_capri_and_bootcut_do_not_hide_real_gaps(self) -> None:
+        outfit = [
+            {"category": "top", "type": "shirt", "primary_color": "white"},
+            {"category": "bottom", "type": "capri pants", "display_name": "capri pants"},
+            {"category": "bottom", "type": "bootcut jeans", "display_name": "bootcut jeans"},
+        ]
+        found = suggest_missing_pieces(
+            {"top", "bottom"},
+            season="winter",
+            outfit_items=outfit,
+            wardrobe=outfit,
+        )
+        titles = " ".join(item["title"].lower() for item in found)
+        self.assertIn("шапк", titles)
+        self.assertTrue(any(word in titles for word in ("ботинк", "кроссов")))

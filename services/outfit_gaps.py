@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 _MAX_ITEMS = 3
 
 _GENERIC_TITLES = {"аксессуар", "верх", "низ", "обувь"}
@@ -111,16 +113,42 @@ def _search_query(base: str, gender: str | None) -> str:
     return cleaned
 
 
+def _norm_color_text(value: object) -> str:
+    return " ".join(
+        str(value or "").lower().replace("ё", "е").replace("_", " ").replace("-", " ").split()
+    )
+
+
+_COLOR_KEYS = tuple(
+    (key, family)
+    for raw, family in _COLOR_FAMILIES.items()
+    for key in (_norm_color_text(raw),)
+    if key
+)
+
+
 def _family(color: object) -> str:
-    text = " ".join(str(color or "").lower().replace("ё", "е").replace("_", " ").replace("-", " ").split())
+    """Сначала точное имя, затем самый длинный ключ. При равной длине — тот, что левее."""
+    text = _norm_color_text(color)
     if not text or text in {"unknown", "none", "null"}:
         return ""
     if text in _COLOR_FAMILIES:
         return _COLOR_FAMILIES[text]
-    for key, family in _COLOR_FAMILIES.items():
-        if key in text:
+    for key, family in _COLOR_KEYS:
+        if text == key:
             return family
-    return ""
+    best_len = -1
+    best_at = 10**9
+    best = ""
+    for key, family in _COLOR_KEYS:
+        at = text.find(key)
+        if at < 0:
+            continue
+        if len(key) > best_len or (len(key) == best_len and at < best_at):
+            best_len = len(key)
+            best_at = at
+            best = family
+    return best
 
 
 def _colors_of(items: list[dict] | None) -> list[str]:
@@ -172,6 +200,18 @@ def _blob(item: dict) -> str:
     ).lower().replace("ё", "е")
 
 
+def _has_term(text: str, needle: str) -> bool:
+    """Граница слова. Русская основа может иметь окончание, английское слово — нет."""
+    folded = needle.lower().replace("ё", "е")
+    if not folded:
+        return False
+    if re.search(r"[а-я]", folded):
+        pattern = rf"(?<!\w){re.escape(folded)}"
+    else:
+        pattern = rf"(?<!\w){re.escape(folded)}s?(?!\w)"
+    return re.search(pattern, text) is not None
+
+
 def _has(items: list[dict] | None, categories: set[str], needles: tuple[str, ...]) -> bool:
     for item in items or []:
         if not isinstance(item, dict):
@@ -180,7 +220,7 @@ def _has(items: list[dict] | None, categories: set[str], needles: tuple[str, ...
         if category in categories:
             return True
         blob = _blob(item)
-        if any(needle in blob for needle in needles):
+        if any(_has_term(blob, needle) for needle in needles):
             return True
     return False
 
