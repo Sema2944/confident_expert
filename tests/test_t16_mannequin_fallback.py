@@ -11,7 +11,7 @@ from bot import storage
 from bot.routers.outfits import _log_outfit_event, visualize_outfit
 from bot.storage import init_storage
 from config.settings import settings
-from services.outfit_visualization_service import MannequinBrief
+from services.outfit_visualization_service import MannequinBrief, MannequinImage
 
 BOT_ID = 8275451029
 HUMAN_ID = 4242
@@ -118,6 +118,27 @@ class MannequinFallbackTests(_VisualizeCase):
         self.assertTrue(caption.startswith("Твой образ на манекене"))
         self.assertNotIn("👗", caption)
         self.assertNotIn("фронт и профиль", caption)
+
+    async def test_text_path_caption_admits_stylization_and_attaches_collage(self) -> None:
+        callback, _stylize, _logs = await self._visualize(
+            description="striped sweater",
+            collage=b"real-cutouts",
+            mannequin=MannequinImage(b"png", "generations", 0),
+        )
+        captions = [call.kwargs.get("caption") or "" for call in callback.message.answer_photo.await_args_list]
+        self.assertTrue(any("Это стилизация по описанию" in caption for caption in captions))
+        self.assertTrue(any("Цвет и крой могут немного отличаться" in caption for caption in captions))
+        self.assertIn("Твои настоящие вещи", captions)
+
+    async def test_edits_path_caption_has_no_stylization_note(self) -> None:
+        callback, _stylize, _logs = await self._visualize(
+            description="striped sweater",
+            collage=b"real-cutouts",
+            mannequin=MannequinImage(b"png", "edits", 2),
+        )
+        captions = [call.kwargs.get("caption") or "" for call in callback.message.answer_photo.await_args_list]
+        self.assertEqual(captions, ["Твой образ на манекене"])
+        self.assertFalse(any("стилизация" in caption for caption in captions))
 
 
 class OutfitEventUserIdTests(unittest.IsolatedAsyncioTestCase):

@@ -1,11 +1,14 @@
 import asyncio
 import logging
 
+import httpx
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import ErrorEvent
 
-from bot.navigation import USER_ERROR_TEXT
+from bot.navigation import USER_ERROR_TEXT, USER_ERROR_TEXT_GENERIC
+from bot.utils.retry import safe_answer
 
 from aiogram import F, Router
 from aiogram.filters import StateFilter
@@ -75,31 +78,46 @@ def build_dispatcher(storage=None) -> Dispatcher:
     return dispatcher
 
 
+def _is_slow_service_error(exc: BaseException) -> bool:
+    """Сетевые и прокси-таймауты. Остальные ошибки — обычный сбой кода."""
+    if isinstance(exc, (TimeoutError, TelegramNetworkError, httpx.TimeoutException, httpx.ConnectError)):
+        return True
+    return any(cls.__name__ == "ProxyTimeoutError" for cls in type(exc).mro())
+
+
+def notice_for_exception(exc: BaseException) -> tuple[str, str]:
+    """Текст человеку и админу. Имя исключения в эти строки не входит."""
+    if _is_slow_service_error(exc):
+        return USER_ERROR_TEXT, "⚠️ Сбой: сервис отвечал медленно (подробности в логе)"
+    return USER_ERROR_TEXT_GENERIC, "⚠️ Сбой в боте (подробности в логе)"
+
+
 async def global_error_handler(event: ErrorEvent, bot: Bot) -> None:
-    """Пользователю — короткая фраза. Имя исключения — в лог и коротко админу."""
+    """Пользователю и админу — короткая фраза. Имя исключения и traceback только в лог."""
     name = type(event.exception).__name__
     logging.exception("Unhandled error: %s", name)
+    user_text, admin_text = notice_for_exception(event.exception)
     try:
         from services.admin_notify_service import AdminNotifyService
         from bot.storage import increment_daily_stat
         await increment_daily_stat("errors_count")
-        await AdminNotifyService.notify(bot, f"🔴 <b>Ошибка</b>\n{name}")
+        await AdminNotifyService.notify(bot, admin_text)
     except Exception:
         logging.exception("Failed to notify admin about %s", name)
-    await _reply_user_error(event)
+    await _reply_user_error(event, user_text)
 
 
-async def _reply_user_error(event: ErrorEvent) -> None:
+async def _reply_user_error(event: ErrorEvent, user_text: str) -> None:
     update = event.update
     try:
         message = getattr(update, "message", None)
         if message is not None:
-            await message.answer(USER_ERROR_TEXT)
+            await safe_answer(message, user_text)
             return
         callback = getattr(update, "callback_query", None)
         if callback is not None:
             if callback.message is not None:
-                await callback.message.answer(USER_ERROR_TEXT)
+                await safe_answer(callback.message, user_text)
             try:
                 await callback.answer()
             except Exception:
@@ -107,7 +125,7 @@ async def _reply_user_error(event: ErrorEvent) -> None:
             return
         edited = getattr(update, "edited_message", None)
         if edited is not None:
-            await edited.answer(USER_ERROR_TEXT)
+            await safe_answer(edited, user_text)
     except Exception:
         logging.exception("Failed to send error notice to user")
 

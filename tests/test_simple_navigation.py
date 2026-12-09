@@ -15,8 +15,8 @@ from bot.keyboards import (
     occasion_keyboard,
     outfit_choice_keyboard,
 )
-from bot.main import USER_ERROR_TEXT, global_error_handler
-from bot.navigation import MENU_UPDATED_TEXT
+from bot.main import global_error_handler
+from bot.navigation import MENU_UPDATED_TEXT, USER_ERROR_TEXT, USER_ERROR_TEXT_GENERIC
 from bot.routers.feedback import save_feedback, unhandled_callback_query
 from bot.routers.menu import cmd_start, handle_city_text, legacy_menu_button
 from bot.routers.outfits import (
@@ -24,6 +24,7 @@ from bot.routers.outfits import (
     _generate_from_occasion,
     buy_outfit,
     buy_outfit_number,
+    capsule_optional,
     change_base,
     outfit_from_item,
     start_occasion,
@@ -131,7 +132,8 @@ class MenuKeyboardTests(unittest.TestCase):
 
 
 class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_user_sees_fixed_text_and_admin_sees_only_the_name(self) -> None:
+    async def test_user_sees_fixed_text_and_admin_sees_no_exception_name(self) -> None:
+        """Раньше админ видел имя RuntimeError. Теперь имя исключения только в логе."""
         message = AsyncMock()
         event = SimpleNamespace(
             update=SimpleNamespace(message=message, callback_query=None, edited_message=None),
@@ -144,12 +146,43 @@ class ErrorHandlerTests(unittest.IsolatedAsyncioTestCase):
             new=notify,
         ):
             await global_error_handler(event, bot)
-        self.assertEqual(message.answer.await_args.args[0], USER_ERROR_TEXT)
-        self.assertNotIn("SECRET_LEAK_TEXT", message.answer.await_args.args[0])
-        self.assertNotIn("RuntimeError", message.answer.await_args.args[0])
+        user_text = message.answer.await_args.args[0]
+        self.assertEqual(user_text, USER_ERROR_TEXT_GENERIC)
+        self.assertNotIn("медленно", user_text)
+        self.assertNotIn("SECRET_LEAK_TEXT", user_text)
+        self.assertNotIn("RuntimeError", user_text)
         admin_text = notify.await_args.args[1]
-        self.assertIn("RuntimeError", admin_text)
+        self.assertNotIn("RuntimeError", admin_text)
         self.assertNotIn("SECRET_LEAK_TEXT", admin_text)
+        self.assertNotIn("медленно", admin_text)
+        self.assertIn("Сбой в боте", admin_text)
+        self.assertIn("подробности в логе", admin_text)
+
+    async def test_proxy_timeout_name_stays_out_of_chat(self) -> None:
+        from python_socks import ProxyTimeoutError
+
+        message = AsyncMock()
+        event = SimpleNamespace(
+            update=SimpleNamespace(message=message, callback_query=None, edited_message=None),
+            exception=ProxyTimeoutError("proxy timed out"),
+        )
+        bot = AsyncMock()
+        notify = AsyncMock()
+        with patch("bot.storage.increment_daily_stat", new=AsyncMock()), patch(
+            "services.admin_notify_service.AdminNotifyService.notify",
+            new=notify,
+        ):
+            await global_error_handler(event, bot)
+        user_text = message.answer.await_args.args[0]
+        admin_text = notify.await_args.args[1]
+        self.assertEqual(user_text, USER_ERROR_TEXT)
+        self.assertNotIn("ProxyTimeoutError", user_text)
+        self.assertNotIn("ProxyTimeoutError", admin_text)
+        self.assertNotIn("proxy timed out", user_text)
+        self.assertNotIn("proxy timed out", admin_text)
+        self.assertIn("медленно", user_text)
+        self.assertIn("медленно", admin_text)
+        self.assertIn("подробности в логе", admin_text)
 
 
 class StartAndCityTests(unittest.IsolatedAsyncioTestCase):
@@ -240,7 +273,26 @@ class OutfitFlowTests(unittest.IsolatedAsyncioTestCase):
         joined = "\n".join(_texts(message))
         self.assertNotIn("Выбери базовую вещь", joined)
         self.assertNotIn("всего гардероба", joined)
-        self.assertIn("необязательна", joined)
+        self.assertNotIn("Капсула необязательна", joined)
+        self.assertNotIn("Собрать из капсулы", joined)
+
+    async def test_old_capsule_optional_callback_still_lists_capsules(self) -> None:
+        callback = AsyncMock()
+        callback.data = "capsule:optional:date"
+        callback.from_user.id = 5
+        state = _State()
+        with patch(
+            "bot.routers.outfits.get_user_capsules",
+            new=AsyncMock(return_value=[{"id": 4, "name": "Офис", "icon": "💊"}]),
+        ):
+            await capsule_optional(callback, state)
+        self.assertIn("Выбери капсулу", callback.message.answer.await_args.args[0])
+        buttons = [
+            button.text
+            for row in callback.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("💊 Офис", buttons)
 
     async def test_other_outfits_use_same_occasion_not_base_picker(self) -> None:
         callback = AsyncMock()

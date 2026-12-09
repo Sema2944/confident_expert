@@ -208,18 +208,40 @@ def suggest_addition(digest: str) -> str:
     )
 
 
+_PLACEHOLDER_LABELS = {"", "unknown", "none", "null", "вещь", "n/a", "-"}
+
+
+def _clean_piece(value: object) -> str:
+    text = " ".join(str(value or "").split())
+    return "" if text.lower() in _PLACEHOLDER_LABELS else text
+
+
 def item_label(item: dict) -> str:
-    name = str(item.get("display_name") or "").strip()
-    if name and name.lower() not in {"unknown", "none"}:
+    """Название, иначе тип из анализа, иначе категория. «Вещь» только если больше не из чего."""
+    name = _clean_piece(item.get("display_name"))
+    if name:
         return name
-    color = str(item.get("primary_color") or "").strip()
-    kind = str(item.get("type") or "").strip()
-    parts = [
-        part
-        for part in (color, kind)
-        if part and part.lower() not in {"unknown", "none"}
-    ]
-    return " ".join(parts) or "Вещь"
+    from bot.utils.translate import format_colored_item_name
+
+    kind = _clean_piece(item.get("type"))
+    fit = _clean_piece(item.get("fit_volume")).lower().replace("_", " ").replace("-", " ")
+    folded = " ".join(kind.lower().replace("_", " ").replace("-", " ").split())
+    wide = fit in {"relaxed", "oversized", "wide", "wide leg"}
+    if folded in {"pants", "trousers", "брюки"} and wide:
+        return "Широкие брюки"
+    if kind:
+        label = format_colored_item_name(item.get("primary_color"), kind)
+        if label and label.lower() not in _PLACEHOLDER_LABELS:
+            return label
+    from config.categories import CATEGORY_NAME_RU, normalize_category
+
+    category = normalize_category(str(item.get("category") or "")) or ""
+    if category == "bottom" and wide:
+        return "Широкие брюки"
+    named = CATEGORY_NAME_RU.get(category, "")
+    if named:
+        return named
+    return "Вещь"
 
 
 def wardrobe_block(match: WardrobeTrendMatch) -> str:

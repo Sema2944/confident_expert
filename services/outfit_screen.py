@@ -330,7 +330,8 @@ async def save_outfit(*, platform: str, user_id: int, outfit_id: str) -> dict:
 
 
 async def outfit_gaps(*, platform: str, user_id: int, outfit_id: str) -> dict:
-    from bot.storage import get_user_gender
+    from bot.routers.outfits import _items_from_payload
+    from bot.storage import get_items, get_user_gender
 
     found = find_outfit(platform, user_id, outfit_id)
     if found is None:
@@ -339,11 +340,19 @@ async def outfit_gaps(*, platform: str, user_id: int, outfit_id: str) -> dict:
     gender = await get_user_gender(user_id)
     fit = gender if gender in {"male", "female"} else None
     slots = set(shown.items_details or {}) or set(shown.items_payload or {})
+    try:
+        wardrobe = await get_items(user_id)
+    except Exception:
+        logger.exception("Failed to load wardrobe for gaps")
+        wardrobe = []
     suggestions = suggest_missing_pieces(
         slots,
         issues=list(shown.issues or []),
         season=bundle.season,
         gender=fit,
+        outfit_items=_items_from_payload(wardrobe, shown.items_payload or {}),
+        wardrobe=wardrobe,
+        occasion=bundle.occasion,
     )
     rows = []
     for item in suggestions:
@@ -403,7 +412,12 @@ async def mannequin_outfit(
     from bot.routers.outfits import _items_from_payload, _payload_from_items
     from bot.routers.payment import club_paywall
     from bot.storage import get_items, get_user_gender, record_paywall_hit
-    from services.outfit_visualization_service import describe_items_for_mannequin, generate_mannequin_image
+    from services.outfit_visualization_service import (
+        describe_items_for_mannequin,
+        garment_attribute_line,
+        generate_mannequin_image,
+        mannequin_user_caption,
+    )
     from services.stylist_rules import explain_score, score_outfit, show_threshold, suggest_one_swap
 
     found = find_outfit(platform, user_id, outfit_id)
@@ -490,10 +504,13 @@ async def mannequin_outfit(
                     }
                 return {"status": 200, "weak": True, "text": "\n".join(lines), "can_improve": can_improve}
 
+    outfit_items = _items_from_payload(wardrobe, shown.items_payload)
     brief = await describe_items_for_mannequin(
         bot,
         shown.items_payload,
         extra_photos=_photos_from_s3(wardrobe, shown.items_payload, user_id),
+        wardrobe_items=wardrobe,
+        user_id=user_id,
     )
     if not brief.description and not brief.references:
         return {"status": 200, "ready": False, "text": "Не удалось собрать образ на манекене. Попробуйте чуть позже."}
@@ -502,6 +519,7 @@ async def mannequin_outfit(
         is_premium=subscription_is_active(user),
         references=brief.references,
         gender=fit,
+        garment_lock=garment_attribute_line(outfit_items),
     )
     if not image:
         if shown.image:
@@ -513,4 +531,4 @@ async def mannequin_outfit(
         return {"status": 200, "ready": False, "text": "Не удалось собрать образ на манекене. Попробуйте чуть позже."}
     shown.mannequin = image
     await increment_mannequin_free_count(user_id)
-    return {"status": 200, "ready": True, "text": "Твой образ на манекене"}
+    return {"status": 200, "ready": True, "text": mannequin_user_caption(image)}

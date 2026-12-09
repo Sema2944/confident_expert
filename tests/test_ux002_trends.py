@@ -14,6 +14,7 @@ from bot.routers.trends import (
     TRENDS_MORE,
     TRENDS_OUTFIT,
     _load_item_photo,
+    _photos_for,
     send_trends,
     trends_keyboard,
     trends_more,
@@ -25,9 +26,11 @@ from services.trend_wardrobe_match import (
     CAPTION_LIMIT,
     WardrobeTrendMatch,
     build_trends_caption,
+    item_label,
     match_wardrobe,
+    wardrobe_block,
 )
-from services.wardrobe_board import render_numbered_collage, render_trend_collage
+from services.wardrobe_board import render_numbered_collage, render_trend_collage, trend_tile_caption
 from services.trend_signals import (
     FEEDS,
     MAX_FEED_BYTES,
@@ -577,6 +580,35 @@ class TrendsScreenTests(unittest.IsolatedAsyncioTestCase):
             photo = await _load_item_photo(5, item, AsyncMock())
         self.assertIsNone(photo)
         telegram.assert_not_awaited()
+
+
+class TrendItemLabelTests(unittest.IsolatedAsyncioTestCase):
+    def test_unnamed_wide_trousers_are_not_called_veshch(self) -> None:
+        item = {
+            "display_name": None,
+            "type": "wide-leg pants",
+            "category": "bottom",
+            "primary_color": "unknown",
+        }
+        self.assertEqual(item_label(item), "Широкие брюки")
+        text = wardrobe_block(WardrobeTrendMatch(items=[item]))
+        self.assertIn("Что из твоего гардероба уже в тренде: Широкие брюки", text)
+        self.assertNotIn("Вещь", text)
+        self.assertEqual(trend_tile_caption(item_label(item)), "Широкие брюки")
+        self.assertEqual(trend_tile_caption("Вещь"), "")
+
+    def test_category_is_used_when_type_is_unknown(self) -> None:
+        item = {"display_name": "Вещь", "type": "unknown", "category": "bottom", "primary_color": "unknown"}
+        self.assertEqual(item_label(item), "Низ")
+        self.assertNotEqual(item_label(item), "Вещь")
+
+    async def test_collage_tiles_use_the_type_label(self) -> None:
+        item = {"id": 4, "display_name": "", "type": "wide-leg pants", "category": "bottom"}
+        with patch("bot.routers.trends._load_item_photo", AsyncMock(return_value=b"jpeg")):
+            photos = await _photos_for(3, [item], None)
+        self.assertEqual(photos, [("Широкие брюки", b"jpeg")])
+        blob = render_trend_collage(photos)
+        self.assertTrue(blob.startswith(b"\xff\xd8"))
 
 
 if __name__ == "__main__":
