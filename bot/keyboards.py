@@ -1,6 +1,6 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
-from bot.navigation import WARDROBE_MENU_TEXT
+from bot.navigation import INVITE_MENU_TEXT, WARDROBE_MENU_TEXT
 from config.categories import (
     CATEGORY_LABELS_RU, SUBCATEGORIES,
     COLORS_RU, SEASONS_RU, FORMALITY_RU,
@@ -13,6 +13,7 @@ def menu_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="✨ Собрать образ"), KeyboardButton(text="📸 Добавить вещь")],
             [KeyboardButton(text=WARDROBE_MENU_TEXT), KeyboardButton(text="💊 Капсулы")],
             [KeyboardButton(text="🔥 Тренды"), KeyboardButton(text="💎 Подписка")],
+            [KeyboardButton(text=INVITE_MENU_TEXT)],
         ],
         resize_keyboard=True,
         is_persistent=True,

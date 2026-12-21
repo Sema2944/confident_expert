@@ -78,6 +78,7 @@ def create_payment(
     amount_rub: int | None = None,
     kind: str = "regular",
     days: int | None = None,
+    platform: str = "telegram",
 ) -> dict[str, str] | None:
     """Создать разовый платёж. Возвращает {payment_id, confirmation_url} или None.
 
@@ -85,6 +86,12 @@ def create_payment(
     """
     if not _yookassa_initialized:
         return None
+    from bot.storage import PLATFORM_MAX, normalize_platform
+
+    platform = normalize_platform(platform)
+    return_url = settings.yookassa_return_url
+    if platform == PLATFORM_MAX and settings.yookassa_return_url_max:
+        return_url = settings.yookassa_return_url_max
 
     price = amount_rub if amount_rub is not None else amount
     if price is None:
@@ -104,7 +111,7 @@ def create_payment(
             },
             "confirmation": {
                 "type": "redirect",
-                "return_url": settings.yookassa_return_url,
+                "return_url": return_url,
             },
             "capture": True,
             "description": description,
@@ -112,6 +119,7 @@ def create_payment(
                 "user_id": str(user_id),
                 "kind": kind,
                 "days": str(period),
+                "platform": platform,
             },
         }, uuid.uuid4())
 
@@ -124,7 +132,7 @@ def create_payment(
         return None
 
 
-async def start_checkout(user_id: int, kind: str) -> dict[str, str] | None:
+async def start_checkout(user_id: int, kind: str, platform: str = "telegram") -> dict[str, str] | None:
     """Считает цену, создаёт платёж в ЮKassa и сохраняет его id до вебхука."""
     from bot.storage import get_club_state, save_payment_intent
     from services.pricing import trial_quote
@@ -145,6 +153,7 @@ async def start_checkout(user_id: int, kind: str) -> dict[str, str] | None:
         amount_rub=quote.amount_rub,
         kind=quote.kind,
         days=quote.days,
+        platform=platform,
     )
     if not result:
         return None
@@ -154,6 +163,7 @@ async def start_checkout(user_id: int, kind: str) -> dict[str, str] | None:
         amount_rub=quote.amount_rub,
         kind=quote.kind,
         days=quote.days,
+        platform=platform,
     )
     return result
 
@@ -219,7 +229,7 @@ async def handle_yookassa_notification(
 
     activated=True только когда клуб продлён этим вызовом.
     """
-    from bot.storage import get_payment_record
+    from bot.storage import get_payment_record, normalize_platform
     from services.subscription_service import apply_payment_once
 
     if settings.yookassa_ip_check and not (source_ip and yookassa_ip_allowed(source_ip)):
@@ -242,6 +252,7 @@ async def handle_yookassa_notification(
     if not intent:
         logger.warning("YooKassa payment %s has no local intent", payment_id)
         return {"status": 400, "activated": False, "user_id": None, "days": None, "reason": "unknown"}
+    platform = normalize_platform(intent.get("platform"))
     if intent["status"] == "succeeded":
         return {
             "status": 200,
@@ -249,6 +260,8 @@ async def handle_yookassa_notification(
             "user_id": int(intent["user_id"]),
             "days": int(intent["days"]),
             "reason": "duplicate",
+            "payment_id": payment_id,
+            "platform": platform,
         }
 
     mismatch = payment_matches_intent(intent, remote)
@@ -264,6 +277,8 @@ async def handle_yookassa_notification(
             "user_id": int(intent["user_id"]),
             "days": int(intent["days"]),
             "reason": "duplicate",
+            "payment_id": payment_id,
+            "platform": platform,
         }
     logger.info(
         "YooKassa payment %s activated user %s kind=%s days=%s",
@@ -278,6 +293,8 @@ async def handle_yookassa_notification(
         "user_id": int(claimed["user_id"]),
         "days": int(claimed["days"]),
         "reason": "activated",
+        "payment_id": payment_id,
+        "platform": platform,
     }
 
 
@@ -295,7 +312,7 @@ async def sync_payment_with_api(
 
     Повторный вызов и поздний вебхук не продлевают срок второй раз.
     """
-    from bot.storage import mark_payment_canceled
+    from bot.storage import mark_payment_canceled, normalize_platform
     from services.subscription_service import apply_payment_once
 
     payment_id = str(intent["payment_id"])
@@ -346,6 +363,7 @@ async def sync_payment_with_api(
         "payment_id": payment_id,
         "user_id": user_id,
         "days": days,
+        "platform": normalize_platform(intent.get("platform")),
     }
 
 
@@ -369,11 +387,14 @@ async def check_latest_user_payment(
             user_id,
             latest["payment_id"],
         )
+        from bot.storage import normalize_platform
+
         return {
             "outcome": "already_active",
             "payment_id": latest["payment_id"],
             "user_id": user_id,
             "days": int(latest["days"]),
+            "platform": normalize_platform(latest.get("platform")),
         }
     logger.info(
         "YooKassa check source=%s user_id=%s payment_id=- remote_status=- outcome=no_pending",

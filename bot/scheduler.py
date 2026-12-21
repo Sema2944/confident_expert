@@ -310,6 +310,23 @@ async def _send_morning_outfits(bot: Bot, current_hour: int | None = None) -> No
             logging.exception("Morning push failed for user %s", user_id)
 
 
+def _platform_split(counts: dict | None) -> str:
+    counts = counts or {}
+    return f"Telegram {int(counts.get('telegram') or 0)}, MAX {int(counts.get('max') or 0)}"
+
+
+def _funnel_report_lines(stats: dict) -> str:
+    sources = stats.get("top_sources") or []
+    top = ", ".join(f"{source} — {count}" for source, count in sources) or "—"
+    return (
+        "\n\n<b>Воронка</b>\n"
+        f"👤 Новые по платформам: {_platform_split(stats.get('new_users_by_platform'))}\n"
+        f"🏷 Топ источников: {top}\n"
+        f"🧪 Проб оплачено: {_platform_split(stats.get('trials_paid_by_platform'))}\n"
+        f"💳 Оплат клуба: {_platform_split(stats.get('club_paid_by_platform'))}"
+    )
+
+
 async def _send_daily_stats_report(bot: Bot) -> None:
     """Ежедневный отчёт статистики для администратора. Один раз на календарный день МСК."""
     if not settings.admin_id:
@@ -330,7 +347,7 @@ async def _send_daily_stats_report(bot: Bot) -> None:
             f"✨ Образов создано: {stats['outfit_requests']}\n"
             f"💎 Новых подписок: {stats['new_subscriptions']}\n"
             f"🔴 Ошибок: {stats['errors_count']}"
-        )
+        ) + _funnel_report_lines(stats)
         await bot.send_message(settings.admin_id, text, parse_mode="HTML")
     except Exception:
         await release_claim(claim_key)
@@ -349,20 +366,40 @@ async def _reconcile_pending_payments(bot: Bot) -> None:
     except Exception:
         logging.exception("Pending payment reconcile failed")
         return
+    from bot.storage import PLATFORM_MAX, normalize_platform
+    from services.club_access import deliver_club_access, send_payment_confirmation
+
     for item in results:
         if item.get("outcome") != "activated":
             continue
+        text = payment_check_text("activated", item.get("days"))
         try:
-            await bot.send_message(
-                item["user_id"],
-                payment_check_text("activated", item.get("days")),
-            )
+            if normalize_platform(item.get("platform")) == PLATFORM_MAX:
+                await send_payment_confirmation(bot, item, text)
+            else:
+                await bot.send_message(item["user_id"], text)
         except Exception:
             logging.exception(
                 "Failed to notify user %s about confirmed payment %s",
                 item.get("user_id"),
                 item.get("payment_id"),
             )
+        await deliver_club_access(item.get("payment_id"), tg_bot=bot)
+
+
+async def _review_club_members(bot: Bot) -> None:
+    """Раз в сутки МСК: кому закончился срок после выданной ссылки. Удаление — только по флагу."""
+    if not settings.club_access_enabled:
+        return
+    claim_key = f"club_expired:{_moscow_day()}"
+    if not await try_claim(claim_key):
+        return
+    try:
+        from services.club_access import review_expired_members
+        await review_expired_members(bot)
+    except Exception:
+        await release_claim(claim_key)
+        logging.exception("Club expired members review failed")
 
 
 async def run_user_scheduler_hour(bot: Bot, current_hour: int | None = None) -> None:
@@ -376,6 +413,8 @@ async def run_user_scheduler_hour(bot: Bot, current_hour: int | None = None) -> 
     await _send_paywall_followups(bot)
     if current_hour == 21:
         await _send_daily_stats_report(bot)
+    if current_hour == 12:
+        await _review_club_members(bot)
 
 
 async def process_due_posts(bot: Bot) -> int:

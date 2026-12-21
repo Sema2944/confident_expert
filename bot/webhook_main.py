@@ -66,6 +66,77 @@ async def on_shutdown(bot: Bot) -> None:
     logging.info("Webhook deleted, session closed")
 
 
+async def notify_payment_activated(bot: Bot, result: dict) -> None:
+    """После activated: подтверждение в платформу платежа, админ, ссылка в клуб. Без исключений."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    from bot.storage import PLATFORM_MAX, normalize_platform
+    from services.admin_notify_service import AdminNotifyService
+    from services.club_access import deliver_club_access, send_payment_confirmation
+    from services.pricing import renewal_notice
+
+    user_id = result["user_id"]
+    platform = normalize_platform(result.get("platform"))
+    try:
+        if platform == PLATFORM_MAX:
+            await send_payment_confirmation(bot, result, f"✅ Клуб включён.\n\n{renewal_notice()}")
+        else:
+            await bot.send_message(
+                user_id,
+                "✅ Клуб включён.\n\n"
+                f"{renewal_notice()}\n\n"
+                "Хочешь получать готовый образ каждое утро? "
+                "Я подберу по погоде и твоему расписанию.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="☀️ Да, присылай в 8:00", callback_data="push:enable:8")],
+                    [InlineKeyboardButton(text="🕐 В другое время", callback_data="push:select_time")],
+                    [InlineKeyboardButton(text="❌ Нет, спасибо", callback_data="push:disable")],
+                ]),
+            )
+    except Exception:
+        logging.exception("Failed to send subscription confirmation to user %s", user_id)
+    try:
+        from bot.storage import increment_daily_stat
+        await increment_daily_stat("new_subscriptions")
+        await AdminNotifyService.notify(
+            bot,
+            f"💎 <b>Новая оплата клуба</b>\nПользователь {user_id} ({platform}), {result['days']} дн.",
+        )
+    except Exception:
+        logging.exception("Failed to send admin payment notification")
+    try:
+        await deliver_club_access(result.get("payment_id"), tg_bot=bot)
+    except Exception:
+        logging.exception("Club access after webhook failed for user %s", user_id)
+
+
+async def yookassa_webhook_response(
+    bot: Bot,
+    body: dict,
+    source_ip: str | None,
+    *,
+    fetch_payment=None,
+) -> tuple[int, str]:
+    """Статус и текст ответа ЮKassa. Ошибка выдачи ссылки ответ не меняет."""
+    kwargs = {"fetch_payment": fetch_payment} if fetch_payment is not None else {}
+    try:
+        result = await handle_yookassa_notification(body=body, source_ip=source_ip, **kwargs)
+    except Exception:
+        logging.exception("YooKassa webhook error")
+        return 500, "Error"
+    logging.info(
+        "YooKassa webhook result=%s user_id=%s",
+        result["reason"],
+        result["user_id"],
+    )
+    if result["activated"] and result["user_id"]:
+        try:
+            await notify_payment_activated(bot, result)
+        except Exception:
+            logging.exception("Payment notifications failed for user %s", result["user_id"])
+    text = "OK" if result["status"] == 200 else result["reason"]
+    return result["status"], text
+
+
 async def main() -> None:
     setup_logging(settings.log_level)
     await init_storage()
@@ -77,6 +148,8 @@ async def main() -> None:
         raise RuntimeError("BOT_TOKEN is required for Telegram webhook mode")
     bot = create_telegram_bot(tg_token)
     await log_telegram_identity(bot)
+    from services.admin_notify_service import AdminNotifyService
+    AdminNotifyService.register_bot(bot)
     dp: Dispatcher = build_dispatcher()
     await _reset_menu_button(bot)
 
@@ -99,47 +172,8 @@ async def main() -> None:
             request.headers.get("X-Forwarded-For"),
             request.remote,
         )
-        try:
-            result = await handle_yookassa_notification(body=body, source_ip=source_ip)
-        except Exception:
-            logging.exception("YooKassa webhook error")
-            return web.Response(text="Error", status=500)
-        logging.info(
-            "YooKassa webhook result=%s user_id=%s",
-            result["reason"],
-            result["user_id"],
-        )
-        if result["activated"] and result["user_id"]:
-            user_id = result["user_id"]
-            try:
-                from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-                from services.pricing import renewal_notice
-                await bot.send_message(
-                    user_id,
-                    "✅ Клуб включён.\n\n"
-                    f"{renewal_notice()}\n\n"
-                    "Хочешь получать готовый образ каждое утро? "
-                    "Я подберу по погоде и твоему расписанию.",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="☀️ Да, присылай в 8:00", callback_data="push:enable:8")],
-                        [InlineKeyboardButton(text="🕐 В другое время", callback_data="push:select_time")],
-                        [InlineKeyboardButton(text="❌ Нет, спасибо", callback_data="push:disable")],
-                    ]),
-                )
-            except Exception:
-                logging.exception("Failed to send subscription confirmation to user %s", user_id)
-            try:
-                from services.admin_notify_service import AdminNotifyService
-                from bot.storage import increment_daily_stat
-                await increment_daily_stat("new_subscriptions")
-                await AdminNotifyService.notify(
-                    bot,
-                    f"💎 <b>Новая оплата клуба</b>\nПользователь {user_id}, {result['days']} дн.",
-                )
-            except Exception:
-                logging.exception("Failed to send admin payment notification")
-        text = "OK" if result["status"] == 200 else result["reason"]
-        return web.Response(text=text, status=result["status"])
+        status, text = await yookassa_webhook_response(bot, body, source_ip)
+        return web.Response(text=text, status=status)
 
     app.router.add_post("/yookassa/webhook", yookassa_webhook)
 

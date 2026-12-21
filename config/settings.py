@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     yookassa_shop_id: str | None = None
     yookassa_secret_key: str | None = None
     yookassa_return_url: str = "https://t.me/wardrobe_24_bot"
+    # Куда вернуть покупателя из MAX. Пусто: YOOKASSA_RETURN_URL.
+    yookassa_return_url_max: str | None = None
     # Клуб. SUBSCRIPTION_PRICE больше не задаёт цену для пользователя.
     club_price_rub: int = 990
     club_period_days: int = 30
@@ -88,6 +90,24 @@ class Settings(BaseSettings):
     # Mini App выключена, пока явно не включат. Бот при этом работает как раньше.
     miniapp_enabled: bool = False
     miniapp_public_url: str = "https://bot.shkaf-rabotaet.ru/miniapp/"
+    # Имена ботов для ссылок с меткой источника и «пригласи подругу».
+    bot_username: str = "wardrobe_24_bot"
+    # Пусто: имя из get_me() MAX-бота, если он запущен в этом процессе.
+    max_bot_username: str | None = None
+    # Ссылка в закрытый клуб после оплаты. false: оплата работает как раньше, ссылок нет.
+    club_access_enabled: bool = False
+    # Id закрытой группы или канала Telegram (-100…). Бот — админ с правом приглашать.
+    club_tg_chat_id: str | None = None
+    # Общая ссылка на закрытый чат клуба в MAX.
+    club_max_invite_url: str | None = None
+    # Id чата клуба в MAX. Нужен только для автоудаления.
+    club_max_chat_id: str | None = None
+    # Выдавать ли ссылку в клуб за пробу.
+    club_link_for_trial: bool = False
+    # false: по истечении срока только список админу, никто не удаляется.
+    club_autokick_enabled: bool = False
+    # Награда за приглашённую подругу. Пока не используется: решение владельца.
+    referral_bonus_days: int = 0
 
     @model_validator(mode="after")
     def normalize_runtime(self) -> "Settings":
@@ -103,6 +123,12 @@ class Settings(BaseSettings):
             self.max_api_url = "https://platform-api.max.ru"
         self.tg_proxy_url = (self.tg_proxy_url or "").strip() or None
         self.ai_proxy_url = (self.ai_proxy_url or "").strip() or None
+        self.bot_username = (self.bot_username or "").strip().lstrip("@") or "wardrobe_24_bot"
+        self.max_bot_username = (self.max_bot_username or "").strip().lstrip("@") or None
+        self.yookassa_return_url_max = (self.yookassa_return_url_max or "").strip() or None
+        self.club_tg_chat_id = (self.club_tg_chat_id or "").strip() or None
+        self.club_max_invite_url = (self.club_max_invite_url or "").strip() or None
+        self.club_max_chat_id = (self.club_max_chat_id or "").strip() or None
         if not self.ai_proxy_connect_timeout or self.ai_proxy_connect_timeout <= 0:
             self.ai_proxy_connect_timeout = 15.0
         return self

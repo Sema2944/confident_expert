@@ -6,6 +6,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from bot.navigation import INVITE_MENU_TEXT
 from bot.storage import set_morning_push
 from config.settings import settings
 from services.payment_service import (
@@ -62,17 +63,77 @@ async def _send_checkout(callback: CallbackQuery, kind: str) -> None:
     logger.info("Payment created for user %s: %s", callback.from_user.id, result["payment_id"])
 
 
+INVITE_BUTTON_TEXT = INVITE_MENU_TEXT
+CLUB_LINK_BUTTON_TEXT = "🔑 Ссылка в клуб"
+
+
+def _extra_rows(*, active: bool) -> list[list[InlineKeyboardButton]]:
+    rows = [[InlineKeyboardButton(text=INVITE_BUTTON_TEXT, callback_data="invite:show")]]
+    if active and settings.club_access_enabled:
+        rows.append([InlineKeyboardButton(text=CLUB_LINK_BUTTON_TEXT, callback_data="club:link")])
+    return rows
+
+
+def subscription_screen_keyboard(offer: dict, *, can_pay: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_pay and not offer["active"]:
+        rows.extend(club_pay_keyboard(offer).inline_keyboard)
+    rows.extend(_extra_rows(active=offer["active"]))
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @router.message(F.text.in_({"💎 Подписка", "💳 Подписка", "Подписка"}))
 async def subscription_info(message: Message) -> None:
     await get_or_create_user(message.from_user.id, message.from_user.username)
     offer = await describe_offer(message.from_user.id)
     if offer["active"]:
-        await message.answer(offer["screen_text"])
+        await message.answer(
+            offer["screen_text"],
+            reply_markup=subscription_screen_keyboard(offer, can_pay=False),
+        )
         return
     if not is_yookassa_configured():
-        await message.answer(f"{offer['screen_text']}\n\nОплата скоро будет доступна.")
+        await message.answer(
+            f"{offer['screen_text']}\n\nОплата скоро будет доступна.",
+            reply_markup=subscription_screen_keyboard(offer, can_pay=False),
+        )
         return
-    await message.answer(offer["screen_text"], reply_markup=club_pay_keyboard(offer))
+    await message.answer(
+        offer["screen_text"],
+        reply_markup=subscription_screen_keyboard(offer, can_pay=True),
+    )
+
+
+@router.callback_query(F.data == "invite:show")
+async def invite_show(callback: CallbackQuery) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.from_user:
+        return
+    from bot.storage import PLATFORM_TELEGRAM
+    from services.funnel_service import invite_screen
+
+    text, _link = await invite_screen(callback.from_user.id, PLATFORM_TELEGRAM)
+    await callback.message.answer(text)
+
+
+@router.callback_query(F.data == "club:link")
+async def club_link(callback: CallbackQuery) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    if not callback.message or not callback.from_user:
+        return
+    from bot.storage import PLATFORM_TELEGRAM
+    from services.club_access import deliver_manual_club_link, manual_link_reply
+
+    status = await deliver_manual_club_link(callback.from_user.id, PLATFORM_TELEGRAM, tg_bot=callback.bot)
+    reply = manual_link_reply(status)
+    if reply:
+        await callback.message.answer(reply)
 
 
 @router.callback_query(F.data == "pay:subscribe")
@@ -108,6 +169,10 @@ async def pay_check(callback: CallbackQuery) -> None:
         await callback.message.answer(text, reply_markup=club_pay_keyboard(offer))
         return
     await callback.message.answer(text)
+    if result["outcome"] in {"activated", "already_active"}:
+        from services.club_access import deliver_club_access
+
+        await deliver_club_access(result.get("payment_id"), tg_bot=callback.bot)
 
 
 # ── Morning push handlers ────────────────────────────────────

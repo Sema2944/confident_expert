@@ -522,6 +522,74 @@ async def init_payment_schema() -> None:
         await db.commit()
 
 
+PLATFORM_TELEGRAM = "telegram"
+PLATFORM_MAX = "max"
+
+
+def normalize_platform(value: object) -> str:
+    """NULL в старых строках payment_records — это Telegram."""
+    return PLATFORM_MAX if str(value or "").strip().lower() == PLATFORM_MAX else PLATFORM_TELEGRAM
+
+
+async def init_funnel_schema() -> None:
+    """Метка источника, рефералка и журнал ссылок в клуб. Только добавление таблиц и колонки."""
+    id_type = "BIGINT" if _USE_PG else "INTEGER"
+    async with _connect() as db:
+        await db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS user_attribution (
+                user_id {id_type} NOT NULL,
+                platform TEXT NOT NULL,
+                source TEXT NOT NULL,
+                payload TEXT,
+                referrer_user_id {id_type},
+                first_seen_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, platform)
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_attribution_source "
+            "ON user_attribution (source, first_seen_at)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_attribution_referrer "
+            "ON user_attribution (referrer_user_id, platform)"
+        )
+        await db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS referral_codes (
+                user_id {id_type} NOT NULL,
+                platform TEXT NOT NULL,
+                code TEXT UNIQUE NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, platform)
+            )
+            """
+        )
+        await db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS club_invites (
+                payment_id TEXT PRIMARY KEY,
+                user_id {id_type} NOT NULL,
+                platform TEXT NOT NULL,
+                issued_at TEXT NOT NULL,
+                status TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_club_invites_user ON club_invites (user_id, platform)"
+        )
+        if _USE_PG:
+            await db.execute("ALTER TABLE payment_records ADD COLUMN IF NOT EXISTS platform TEXT")
+        else:
+            columns = {row["name"] for row in await db.fetch("PRAGMA table_info(payment_records)")}
+            if "platform" not in columns:
+                await db.execute("ALTER TABLE payment_records ADD COLUMN platform TEXT")
+        await db.commit()
+
+
 async def init_storage() -> None:
     logger.info("Storage backend: %s", storage_backend_label(_DB_URL if _USE_PG else "", str(_STORAGE_PATH)))
     if _USE_PG:
@@ -529,6 +597,7 @@ async def init_storage() -> None:
     else:
         await _init_sqlite()
     await init_payment_schema()
+    await init_funnel_schema()
     await _migrate_display_names()
 
 
@@ -569,22 +638,23 @@ async def save_payment_intent(
     amount_rub: int,
     kind: str,
     days: int,
+    platform: str = PLATFORM_TELEGRAM,
 ) -> None:
     created = datetime.now(timezone.utc).isoformat()
     async with _connect() as db:
         await db.execute(
             f"""
             INSERT INTO payment_records
-                (payment_id, user_id, amount_rub, kind, days, status, created_at)
-            VALUES ({_ph(1)}, {_ph(2)}, {_ph(3)}, {_ph(4)}, {_ph(5)}, {_ph(6)}, {_ph(7)})
+                (payment_id, user_id, amount_rub, kind, days, status, created_at, platform)
+            VALUES ({_ph(1)}, {_ph(2)}, {_ph(3)}, {_ph(4)}, {_ph(5)}, {_ph(6)}, {_ph(7)}, {_ph(8)})
             """,
-            (payment_id, user_id, amount_rub, kind, days, "pending", created),
+            (payment_id, user_id, amount_rub, kind, days, "pending", created, normalize_platform(platform)),
         )
         await db.commit()
 
 
 _PAYMENT_COLUMNS = (
-    "payment_id, user_id, amount_rub, kind, days, status, created_at"
+    "payment_id, user_id, amount_rub, kind, days, status, created_at, platform"
 )
 
 
@@ -650,6 +720,232 @@ async def mark_payment_canceled(payment_id: str) -> None:
             WHERE payment_id = {_ph(1)} AND status = 'pending'
             """,
             (payment_id,),
+        )
+        await db.commit()
+
+
+async def get_latest_succeeded_payment(user_id: int) -> dict | None:
+    async with _connect() as db:
+        return await db.fetchone(
+            f"""
+            SELECT {_PAYMENT_COLUMNS}
+            FROM payment_records
+            WHERE user_id = {_ph(1)} AND status = 'succeeded'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (user_id,),
+        )
+
+
+# ─── Funnel: source, referrals, club invites ────────────────────
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+async def user_profile_exists(user_id: int) -> bool:
+    async with _connect() as db:
+        row = await db.fetchone(
+            f"SELECT user_id FROM user_profiles WHERE user_id = {_ph(1)}", (user_id,),
+        )
+    return row is not None
+
+
+async def get_user_profile(user_id: int) -> dict | None:
+    async with _connect() as db:
+        return await db.fetchone(
+            f"SELECT * FROM user_profiles WHERE user_id = {_ph(1)}", (user_id,),
+        )
+
+
+async def save_attribution(
+    user_id: int,
+    platform: str,
+    source: str,
+    payload: str | None,
+    referrer_user_id: int | None = None,
+) -> bool:
+    """Первое касание. True, если запись создана; повторный вызов ничего не меняет."""
+    async with _connect() as db:
+        row = await db.fetchone(
+            f"""
+            INSERT INTO user_attribution
+                (user_id, platform, source, payload, referrer_user_id, first_seen_at)
+            VALUES ({_ph(1)}, {_ph(2)}, {_ph(3)}, {_ph(4)}, {_ph(5)}, {_ph(6)})
+            ON CONFLICT (user_id, platform) DO NOTHING
+            RETURNING user_id
+            """,
+            (user_id, normalize_platform(platform), source, payload, referrer_user_id, _utc_iso()),
+        )
+        await db.commit()
+    return row is not None
+
+
+async def get_attribution(user_id: int, platform: str) -> dict | None:
+    async with _connect() as db:
+        return await db.fetchone(
+            f"""
+            SELECT user_id, platform, source, payload, referrer_user_id, first_seen_at
+            FROM user_attribution WHERE user_id = {_ph(1)} AND platform = {_ph(2)}
+            """,
+            (user_id, normalize_platform(platform)),
+        )
+
+
+_REFERRAL_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+_REFERRAL_CODE_LENGTH = 8
+
+
+def _new_referral_code() -> str:
+    import secrets
+
+    return "".join(secrets.choice(_REFERRAL_ALPHABET) for _ in range(_REFERRAL_CODE_LENGTH))
+
+
+async def get_referral_code(user_id: int, platform: str) -> str | None:
+    async with _connect() as db:
+        value = await db.fetchval(
+            f"SELECT code FROM referral_codes WHERE user_id = {_ph(1)} AND platform = {_ph(2)}",
+            (user_id, normalize_platform(platform)),
+        )
+    return str(value) if value else None
+
+
+async def get_or_create_referral_code(user_id: int, platform: str) -> str:
+    """Код создаётся один раз на (user_id, platform). Коллизия кода — новая попытка."""
+    platform = normalize_platform(platform)
+    existing = await get_referral_code(user_id, platform)
+    if existing:
+        return existing
+    for _ in range(5):
+        async with _connect() as db:
+            await db.execute(
+                f"""
+                INSERT INTO referral_codes (user_id, platform, code, created_at)
+                VALUES ({_ph(1)}, {_ph(2)}, {_ph(3)}, {_ph(4)})
+                ON CONFLICT DO NOTHING
+                """,
+                (user_id, platform, _new_referral_code(), _utc_iso()),
+            )
+            await db.commit()
+        saved = await get_referral_code(user_id, platform)
+        if saved:
+            return saved
+    raise RuntimeError("referral code was not created")
+
+
+async def find_referral_owner(code: str) -> dict | None:
+    async with _connect() as db:
+        return await db.fetchone(
+            f"SELECT user_id, platform FROM referral_codes WHERE code = {_ph(1)}",
+            (code,),
+        )
+
+
+async def get_referral_stats(user_id: int, platform: str) -> dict:
+    """Сколько пришло по ссылке и сколько из них оплатили клуб (intro/regular, не проба)."""
+    platform = normalize_platform(platform)
+    async with _connect() as db:
+        invited = await db.fetchval(
+            f"""
+            SELECT COUNT(*) FROM user_attribution
+            WHERE referrer_user_id = {_ph(1)} AND platform = {_ph(2)}
+            """,
+            (user_id, platform),
+        )
+        paid = await db.fetchval(
+            f"""
+            SELECT COUNT(*) FROM user_attribution a
+            WHERE a.referrer_user_id = {_ph(1)} AND a.platform = {_ph(2)}
+              AND EXISTS (
+                SELECT 1 FROM payment_records p
+                WHERE p.user_id = a.user_id
+                  AND p.status = 'succeeded'
+                  AND p.kind IN ('intro', 'regular')
+                  AND COALESCE(p.platform, 'telegram') = a.platform
+              )
+            """,
+            (user_id, platform),
+        )
+    return {"invited": int(invited or 0), "paid": int(paid or 0)}
+
+
+async def claim_club_invite(payment_id: str, user_id: int, platform: str) -> bool:
+    """Одна строка журнала на ключ. False — выдача по этому ключу уже была или идёт."""
+    async with _connect() as db:
+        row = await db.fetchone(
+            f"""
+            INSERT INTO club_invites (payment_id, user_id, platform, issued_at, status)
+            VALUES ({_ph(1)}, {_ph(2)}, {_ph(3)}, {_ph(4)}, 'issuing')
+            ON CONFLICT (payment_id) DO NOTHING
+            RETURNING payment_id
+            """,
+            (payment_id, user_id, normalize_platform(platform), _utc_iso()),
+        )
+        await db.commit()
+    return row is not None
+
+
+async def set_club_invite_status(payment_id: str, status: str) -> None:
+    async with _connect() as db:
+        await db.execute(
+            f"UPDATE club_invites SET status = {_ph(1)} WHERE payment_id = {_ph(2)}",
+            (status, payment_id),
+        )
+        await db.commit()
+
+
+async def get_club_invite(payment_id: str) -> dict | None:
+    async with _connect() as db:
+        return await db.fetchone(
+            f"""
+            SELECT payment_id, user_id, platform, issued_at, status
+            FROM club_invites WHERE payment_id = {_ph(1)}
+            """,
+            (payment_id,),
+        )
+
+
+async def count_manual_club_invites(user_id: int, platform: str, since_iso: str | None = None) -> int:
+    """Выдачи по кнопке «Ссылка в клуб»: их ключ содержит '#'."""
+    sql = (
+        f"SELECT COUNT(*) FROM club_invites "
+        f"WHERE user_id = {_ph(1)} AND platform = {_ph(2)} AND payment_id LIKE '%#%'"
+    )
+    params: tuple = (user_id, normalize_platform(platform))
+    if since_iso:
+        sql += f" AND issued_at >= {_ph(3)}"
+        params = params + (since_iso,)
+    async with _connect() as db:
+        value = await db.fetchval(sql, params)
+    return int(value or 0)
+
+
+async def list_club_invite_events() -> list[dict]:
+    async with _connect() as db:
+        return await db.fetch(
+            """
+            SELECT payment_id, user_id, platform, issued_at, status
+            FROM club_invites
+            WHERE status IN ('issued', 'manual', 'removed')
+            ORDER BY issued_at ASC
+            """
+        )
+
+
+async def record_club_removal(user_id: int, platform: str) -> None:
+    platform = normalize_platform(platform)
+    stamp = _utc_iso()
+    async with _connect() as db:
+        await db.execute(
+            f"""
+            INSERT INTO club_invites (payment_id, user_id, platform, issued_at, status)
+            VALUES ({_ph(1)}, {_ph(2)}, {_ph(3)}, {_ph(4)}, 'removed')
+            ON CONFLICT (payment_id) DO NOTHING
+            """,
+            (f"removed:{platform}:{user_id}:{stamp}", user_id, platform, stamp),
         )
         await db.commit()
 
@@ -1326,7 +1622,72 @@ async def increment_daily_stat(stat_name: str) -> None:
         await db.commit()
 
 
-async def get_stats_for_daily_report() -> dict:
+def _utc_day_bounds(now: datetime | None = None) -> tuple[str, str]:
+    """Сутки UTC, как date('now') у SQLite-отчёта. created_at и first_seen_at — ISO UTC-строки."""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    day = current.astimezone(timezone.utc).date()
+    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    return start.isoformat(), (start + timedelta(days=1)).isoformat()
+
+
+def _by_platform(rows: list[dict]) -> dict[str, int]:
+    counts = {PLATFORM_TELEGRAM: 0, PLATFORM_MAX: 0}
+    for row in rows:
+        counts[normalize_platform(row.get("platform"))] += int(row.get("cnt") or 0)
+    return counts
+
+
+async def get_funnel_stats_for_day(now: datetime | None = None) -> dict:
+    start, end = _utc_day_bounds(now)
+    async with _connect() as db:
+        users = await db.fetch(
+            f"""
+            SELECT platform, COUNT(*) AS cnt FROM user_attribution
+            WHERE first_seen_at >= {_ph(1)} AND first_seen_at < {_ph(2)}
+            GROUP BY platform
+            """,
+            (start, end),
+        )
+        sources = await db.fetch(
+            f"""
+            SELECT source, COUNT(*) AS cnt FROM user_attribution
+            WHERE first_seen_at >= {_ph(1)} AND first_seen_at < {_ph(2)}
+            GROUP BY source
+            ORDER BY cnt DESC, source ASC
+            LIMIT 5
+            """,
+            (start, end),
+        )
+        trials = await db.fetch(
+            f"""
+            SELECT platform, COUNT(*) AS cnt FROM payment_records
+            WHERE status = 'succeeded' AND kind = 'trial'
+              AND created_at >= {_ph(1)} AND created_at < {_ph(2)}
+            GROUP BY platform
+            """,
+            (start, end),
+        )
+        club = await db.fetch(
+            f"""
+            SELECT platform, COUNT(*) AS cnt FROM payment_records
+            WHERE status = 'succeeded' AND kind IN ('intro', 'regular')
+              AND created_at >= {_ph(1)} AND created_at < {_ph(2)}
+            GROUP BY platform
+            """,
+            (start, end),
+        )
+    return {
+        "new_users_by_platform": _by_platform(users),
+        "top_sources": [(str(row["source"]), int(row["cnt"])) for row in sources],
+        "trials_paid_by_platform": _by_platform(trials),
+        "club_paid_by_platform": _by_platform(club),
+    }
+
+
+async def get_stats_for_daily_report(now: datetime | None = None) -> dict:
+    funnel = await get_funnel_stats_for_day(now)
     if _USE_PG:
         date_expr = "CURRENT_DATE::TEXT"
         date_cmp = "created_at::DATE = CURRENT_DATE"
@@ -1366,6 +1727,7 @@ async def get_stats_for_daily_report() -> dict:
         "outfit_requests": outfit_requests,
         "new_subscriptions": today_row["new_subscriptions"] if today_row else 0,
         "errors_count": today_row["errors_count"] if today_row else 0,
+        **funnel,
     }
 
 

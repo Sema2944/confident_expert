@@ -1,11 +1,14 @@
+import logging
+
 from aiogram import F, Router
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.keyboards import city_skip_keyboard, location_request_keyboard, menu_keyboard
 from bot.navigation import (
     ALWAYS_LEGACY_TEXTS,
+    INVITE_MENU_TEXT,
     LEGACY_WARDROBE_TEXTS,
     MAIN_MENU_TEXTS,
     STALE_REPLY_TEXTS,
@@ -21,6 +24,7 @@ from services.wardrobe_analysis_service import analyze_wardrobe_gaps
 from services.weather_service import CITY_COORDS
 
 router = Router()
+logger = logging.getLogger(__name__)
 
 # Ключи текущего сценария. Погоду и последний образ кнопка меню не трогает.
 _SCENARIO_EXACT = {"capsule_items_ids"}
@@ -83,6 +87,9 @@ async def run_main_menu_action(message: Message, state: FSMContext) -> None:
         from bot.routers.payment import subscription_info
         await subscription_info(message)
         return
+    if text == INVITE_MENU_TEXT:
+        await cmd_invite(message)
+        return
     await show_fresh_menu(message, state)
 
 
@@ -126,10 +133,24 @@ async def stale_reply_button(message: Message, state: FSMContext) -> None:
 
 
 @router.message(Command("start", ignore_mention=True), StateFilter("*"))
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(message: Message, state: FSMContext, command: CommandObject | None = None) -> None:
     await state.clear()
+    from bot.storage import PLATFORM_TELEGRAM, user_profile_exists
+    from services.funnel_service import record_first_touch
     from services.subscription_service import get_or_create_user, activate_subscription
+
+    is_new_user = not await user_profile_exists(message.from_user.id)
     await get_or_create_user(message.from_user.id, message.from_user.username)
+    touch = {"source": None}
+    try:
+        touch = await record_first_touch(
+            message.from_user.id,
+            PLATFORM_TELEGRAM,
+            command.args if command else None,
+            is_new_user=is_new_user,
+        )
+    except Exception:
+        logger.exception("Attribution failed for user %s", message.from_user.id)
 
     from config.settings import settings
     if settings.admin_id and message.from_user.id == settings.admin_id:
@@ -140,9 +161,10 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         try:
             from services.admin_notify_service import AdminNotifyService
             username = f"@{message.from_user.username}" if message.from_user.username else str(message.from_user.id)
+            source_line = f"\nисточник: {touch['source']}" if touch.get("source") else ""
             await AdminNotifyService.notify(
                 message.bot,
-                f"👤 <b>Новый пользователь</b>\n{username} (id: {message.from_user.id})",
+                f"👤 <b>Новый пользователь</b>\n{username} (id: {message.from_user.id}){source_line}",
             )
         except Exception:
             pass
@@ -266,6 +288,15 @@ async def cmd_menu(message: Message, state: FSMContext) -> None:
 @router.message(Command("help", ignore_mention=True), StateFilter("*"))
 async def cmd_help(message: Message) -> None:
     await message.answer(HELP_MESSAGE)
+
+
+@router.message(Command("invite", ignore_mention=True), StateFilter("*"))
+async def cmd_invite(message: Message) -> None:
+    from bot.storage import PLATFORM_TELEGRAM
+    from services.funnel_service import invite_screen
+
+    text, _link = await invite_screen(message.from_user.id, PLATFORM_TELEGRAM)
+    await message.answer(text)
 
 
 @router.message(Command("admin_premium"))
