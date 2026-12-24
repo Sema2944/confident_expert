@@ -24,6 +24,19 @@ logger = logging.getLogger(__name__)
 
 router = Router()
 
+_PLATFORM = "max"
+
+
+def _account_rows(*, active: bool) -> list[list]:
+    rows = [[CallbackButton(text="👭 Пригласить подругу", payload="action:invite")]]
+    if active and settings.club_access_enabled:
+        rows.append([CallbackButton(text="🔑 Ссылка в клуб", payload="action:club_link")])
+    return rows
+
+
+def account_keyboard(*, active: bool):
+    return _inline_kb([*_account_rows(active=active), [CallbackButton(text="🏠 Меню", payload="action:menu")]])
+
 
 @router.message_callback(F.callback.payload == "action:subscribe")
 async def cb_subscribe(event: MessageCallback, context: MemoryContext):
@@ -39,7 +52,7 @@ async def cb_subscribe(event: MessageCallback, context: MemoryContext):
         await event.bot.send_message(
             chat_id=chat_id,
             text=offer["screen_text"],
-            attachments=[menu_keyboard()],
+            attachments=[account_keyboard(active=True)],
         )
         return
 
@@ -47,19 +60,19 @@ async def cb_subscribe(event: MessageCallback, context: MemoryContext):
         await event.bot.send_message(
             chat_id=chat_id,
             text=f"{offer['screen_text']}\n\nОплата скоро будет доступна.",
-            attachments=[menu_keyboard()],
+            attachments=[account_keyboard(active=False)],
         )
         return
 
     links = []
     if offer["trial_available"]:
-        trial = await start_checkout(user_id, "trial")
+        trial = await start_checkout(user_id, "trial", platform=_PLATFORM)
         if trial:
             links.append(LinkButton(
                 text=f"💳 {settings.trial_days} дня за {settings.trial_price_rub} ₽",
                 url=trial["confirmation_url"],
             ))
-    monthly = await start_checkout(user_id, "monthly")
+    monthly = await start_checkout(user_id, "monthly", platform=_PLATFORM)
     if monthly:
         links.append(LinkButton(
             text=f"💳 Клуб — {offer['quote'].amount_rub} ₽",
@@ -77,6 +90,7 @@ async def cb_subscribe(event: MessageCallback, context: MemoryContext):
 
     rows = [[button] for button in links]
     rows.append([CallbackButton(text="Я оплатил", payload="action:paid")])
+    rows.extend(_account_rows(active=False))
     await event.bot.send_message(
         chat_id=chat_id,
         text=f"{offer['screen_text']}\n\nПосле оплаты клуб включится автоматически.",
@@ -97,3 +111,21 @@ async def cb_paid(event: MessageCallback, context: MemoryContext):
         text=payment_check_text(result["outcome"], result.get("days")),
         attachments=[menu_keyboard()],
     )
+    if result["outcome"] in {"activated", "already_active"}:
+        from services.club_access import deliver_club_access
+
+        await deliver_club_access(result.get("payment_id"))
+
+
+@router.message_callback(F.callback.payload == "action:club_link")
+async def cb_club_link(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    user_id = event.callback.user.user_id
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    from services.club_access import deliver_manual_club_link, manual_link_reply
+
+    reply = manual_link_reply(await deliver_manual_club_link(user_id, _PLATFORM))
+    if reply:
+        await event.bot.send_message(chat_id=chat_id, text=reply, attachments=[menu_keyboard()])

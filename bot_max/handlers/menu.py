@@ -17,13 +17,26 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 
+async def _start_user(user_id: int, raw_payload: str | None) -> None:
+    """Профиль и первое касание. Ошибка атрибуции не ломает /start."""
+    from bot.storage import PLATFORM_MAX, user_profile_exists
+    from services.funnel_service import record_first_touch
+    from services.subscription_service import get_or_create_user
+
+    is_new_user = not await user_profile_exists(user_id)
+    await get_or_create_user(user_id)
+    try:
+        await record_first_touch(user_id, PLATFORM_MAX, raw_payload, is_new_user=is_new_user)
+    except Exception:
+        logger.exception("MAX attribution failed for user %s", user_id)
+
+
 @router.bot_started()
 async def on_bot_started(event: BotStarted, context: MemoryContext):
-    """Пользователь нажал «Начать» (аналог /start)."""
+    """Пользователь нажал «Начать» (аналог /start). payload — метка из ссылки ?start=."""
     logger.info("MAX bot_started from user %s, chat %s", event.user.user_id, event.chat_id)
     user_id = event.user.user_id
-    from services.subscription_service import get_or_create_user
-    await get_or_create_user(user_id)
+    await _start_user(user_id, getattr(event, "payload", None))
 
     items = await get_items(user_id)
     if not items:
@@ -47,8 +60,9 @@ async def cmd_start(event: MessageCreated, context: MemoryContext):
         return
     logger.info("MAX /start from user %s", event.message.sender.user_id)
     user_id = event.message.sender.user_id
-    from services.subscription_service import get_or_create_user
-    await get_or_create_user(user_id)
+    from services.funnel_service import start_args_from_text
+    body = event.message.body
+    await _start_user(user_id, start_args_from_text(body.text if body else None))
 
     items = await get_items(user_id)
     if not items:
@@ -97,6 +111,34 @@ async def cb_menu(event: MessageCallback, context: MemoryContext):
             text="Меню:",
             attachments=[menu_keyboard()],
         )
+
+
+async def _send_invite(bot, chat_id: int, user_id: int) -> None:
+    from bot.storage import PLATFORM_MAX
+    from services.funnel_service import invite_screen
+
+    text, _link = await invite_screen(user_id, PLATFORM_MAX)
+    await bot.send_message(chat_id=chat_id, text=text, attachments=[back_to_menu_keyboard()])
+
+
+@router.message_created(Command("invite"))
+async def cmd_invite(event: MessageCreated, context: MemoryContext):
+    if not event.message.sender:
+        return
+    from bot.storage import PLATFORM_MAX
+    from services.funnel_service import invite_screen
+
+    text, _link = await invite_screen(event.message.sender.user_id, PLATFORM_MAX)
+    await event.message.answer(text, attachments=[back_to_menu_keyboard()])
+
+
+@router.message_callback(F.callback.payload == "action:invite")
+async def cb_invite(event: MessageCallback, context: MemoryContext):
+    await event.answer()
+    chat_id = event.message.recipient.chat_id if event.message else None
+    if not chat_id:
+        return
+    await _send_invite(event.bot, chat_id, event.callback.user.user_id)
 
 
 @router.message_created()

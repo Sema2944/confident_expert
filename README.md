@@ -61,6 +61,40 @@ does not charge again by itself. Prices are `CLUB_PRICE_RUB`, `CLUB_PERIOD_DAYS`
 IP is outside YooKassa's published ranges. Activation still re-fetches the
 payment from the YooKassa API and ignores a repeated `payment_id`.
 
+Each payment stores its platform (`telegram` or `max`; empty means Telegram),
+and the confirmation goes to the bot the user paid from.
+`YOOKASSA_RETURN_URL_MAX` is the return address for MAX payments; when it is
+empty, `YOOKASSA_RETURN_URL` is used.
+
+After a paid payment the bot sends one link to the closed club chat. This only
+happens when `CLUB_ACCESS_ENABLED=true`, which is off by default:
+
+- In Telegram it creates a personal link to `CLUB_TG_CHAT_ID`: one join, valid
+  for 24 hours. The bot must be an admin of that group with the right to invite.
+- In MAX it sends the shared `CLUB_MAX_INVITE_URL`.
+
+The webhook, the «Я оплатил» button and the scheduler check all issue at most
+one link per `payment_id`. If a link can't be sent, the subscription stays
+active, the user is told the link will come later, and the admin gets the
+`payment_id` and the reason.
+
+A trial gets a link only with `CLUB_LINK_FOR_TRIAL=true`. Active members can
+ask for a new link with «🔑 Ссылка в клуб», up to 3 times a day.
+
+Every day at 12:00 Moscow time the bot reviews members whose subscription has
+expired:
+
+- With `CLUB_AUTOKICK_ENABLED=false` (the default) the admin gets only a list.
+- With `true` the bot removes them: a ban followed by an unban in Telegram, and
+  a kick from `CLUB_MAX_CHAT_ID` in MAX.
+
+The admin is never removed.
+
+`BOT_USERNAME` and `MAX_BOT_USERNAME` build the `?start=` links and the
+«👭 Пригласить подругу» link (`/invite`). `REFERRAL_BONUS_DAYS` is reserved
+and unused. The link formats, source tags and the daily report are described in
+[docs/FUNNEL.md](docs/FUNNEL.md).
+
 ## Schedulers
 
 `CHANNEL_AUTOPOST_ENABLED` (default `false`) only seeds and publishes posts to the

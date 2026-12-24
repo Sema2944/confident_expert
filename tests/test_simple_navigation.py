@@ -74,7 +74,7 @@ def _texts(message) -> list[str]:
 
 
 class MenuKeyboardTests(unittest.TestCase):
-    def test_main_menu_is_six_buttons_in_two_columns(self) -> None:
+    def test_main_menu_is_six_buttons_in_two_columns_plus_invite(self) -> None:
         rows = [[button.text for button in row] for row in menu_keyboard().keyboard]
         self.assertEqual(
             rows,
@@ -82,6 +82,7 @@ class MenuKeyboardTests(unittest.TestCase):
                 ["✨ Собрать образ", "📸 Добавить вещь"],
                 ["🗄 Мой гардероб", "💊 Капсулы"],
                 ["🔥 Тренды", "💎 Подписка"],
+                ["👭 Пригласить подругу"],
             ],
         )
         flat = [text for row in rows for text in row]

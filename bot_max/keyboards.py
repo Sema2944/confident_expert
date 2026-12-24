@@ -2,7 +2,7 @@
 
 from maxapi.types import CallbackButton, LinkButton
 
-from bot.navigation import WARDROBE_MENU_TEXT
+from bot.navigation import INVITE_MENU_TEXT, WARDROBE_MENU_TEXT
 from maxapi.types.attachments.attachment import ButtonsPayload
 from maxapi.types.attachments.buttons.attachment_button import AttachmentButton
 
@@ -25,6 +25,7 @@ def menu_keyboard() -> AttachmentButton:
         [
             CallbackButton(text="💎 Подписка", payload="action:subscribe"),
         ],
+        [CallbackButton(text=INVITE_MENU_TEXT, payload="action:invite")],
     ])
 
 

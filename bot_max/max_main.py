@@ -67,6 +67,8 @@ async def main():
             )
             return
         logger.info("MAX: get_me OK — user_id=%s username=%s", me_user_id, me_username)
+        from bot_max.notify import set_max_bot
+        set_max_bot(bot, me_username)
     except Exception:
         logger.exception("MAX: get_me failed — проверьте MAX_BOT_TOKEN (401 / InvalidToken)")
         return

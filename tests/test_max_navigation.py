@@ -58,7 +58,7 @@ class MaxNavigationTests(unittest.IsolatedAsyncioTestCase):
                 payloads.append(button.payload)
         self.assertEqual(
             payloads,
-            ["action:outfit", "action:wardrobe", "action:upload", "action:subscribe"],
+            ["action:outfit", "action:wardrobe", "action:upload", "action:subscribe", "action:invite"],
         )
 
         analysis = ItemAnalysis(type="shirt", display_name=" ", photo_quality="good")
